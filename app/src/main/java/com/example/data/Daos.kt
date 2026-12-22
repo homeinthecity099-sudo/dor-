@@ -15,8 +15,14 @@ interface StudentDao {
   @Query("SELECT * FROM students ORDER BY id ASC")
   suspend fun getAllOnce(): List<StudentEntity>
 
+  @Query("SELECT * FROM students WHERE syncState != 'SYNCED' ORDER BY updatedAt ASC")
+  suspend fun getPendingSync(): List<StudentEntity>
+
   @Query("SELECT * FROM students WHERE id = :id LIMIT 1")
   suspend fun getById(id: Long): StudentEntity?
+
+  @Query("SELECT * FROM students WHERE remoteId = :remoteId LIMIT 1")
+  suspend fun getByRemoteId(remoteId: String): StudentEntity?
 
   @Query("SELECT * FROM students WHERE LOWER(TRIM(studentCode)) = LOWER(TRIM(:code)) LIMIT 1")
   suspend fun getByCode(code: String): StudentEntity?
@@ -37,7 +43,10 @@ interface StudentDao {
   @Update
   suspend fun update(student: StudentEntity)
 
-  @Query("UPDATE students SET isArchived = :archived, updatedAt = :updatedAt WHERE id = :id")
+  @Query("UPDATE students SET remoteId = :remoteId, syncState = :syncState WHERE id = :id")
+  suspend fun markSyncResult(id: Long, remoteId: String?, syncState: String)
+
+  @Query("UPDATE students SET isArchived = :archived, updatedAt = :updatedAt, syncState = 'PENDING' WHERE id = :id")
   suspend fun setArchived(id: Long, archived: Boolean, updatedAt: Long)
 
   @Query("DELETE FROM students WHERE id = :id")
@@ -54,6 +63,9 @@ interface AttendanceDao {
 
   @Query("SELECT * FROM attendance ORDER BY date ASC, shift ASC, period ASC, studentId ASC")
   suspend fun getAllOnce(): List<AttendanceEntity>
+
+  @Query("SELECT * FROM attendance WHERE syncState != 'SYNCED' ORDER BY updatedAt ASC")
+  suspend fun getPendingSync(): List<AttendanceEntity>
 
   @Query("SELECT * FROM attendance WHERE date = :date AND shift = :shift")
   suspend fun getForDateAndShift(date: String, shift: Int): List<AttendanceEntity>
@@ -72,6 +84,20 @@ interface AttendanceDao {
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertAll(records: List<AttendanceEntity>)
+
+  @Query(
+    "UPDATE attendance SET remoteId = :remoteId, syncState = :syncState, " +
+      "recordedById = CASE WHEN :recordedById != '' THEN :recordedById ELSE recordedById END, " +
+      "recordedByName = CASE WHEN :recordedByName != '' THEN :recordedByName ELSE recordedByName END " +
+      "WHERE id = :id"
+  )
+  suspend fun markSyncResult(
+    id: Long,
+    remoteId: String?,
+    syncState: String,
+    recordedById: String,
+    recordedByName: String,
+  )
 
   @Query(
     "DELETE FROM attendance WHERE studentId = :studentId AND date = :date " +
@@ -144,4 +170,43 @@ interface AuditLogDao {
 
   @Query("DELETE FROM audit_logs")
   suspend fun deleteAll()
+}
+
+@Dao
+interface CachedProfileDao {
+  @Query("SELECT * FROM cached_profiles ORDER BY role ASC, fullName ASC")
+  fun observeAll(): Flow<List<CachedProfileEntity>>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(profiles: List<CachedProfileEntity>)
+
+  @Query("DELETE FROM cached_profiles")
+  suspend fun clearAll()
+}
+
+@Dao
+interface CachedRoomDao {
+  @Query("SELECT * FROM cached_rooms ORDER BY roomNumber ASC")
+  fun observeAll(): Flow<List<CachedRoomEntity>>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(rooms: List<CachedRoomEntity>)
+
+  @Query("DELETE FROM cached_rooms")
+  suspend fun clearAll()
+}
+
+@Dao
+interface CachedAssignmentDao {
+  @Query("SELECT * FROM cached_assignments")
+  fun observeAll(): Flow<List<CachedAssignmentEntity>>
+
+  @Query("SELECT * FROM cached_assignments WHERE teacherId = :teacherId")
+  suspend fun getForTeacher(teacherId: String): List<CachedAssignmentEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(assignments: List<CachedAssignmentEntity>)
+
+  @Query("DELETE FROM cached_assignments")
+  suspend fun clearAll()
 }

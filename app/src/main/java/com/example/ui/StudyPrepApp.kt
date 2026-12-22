@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Dashboard
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -68,9 +70,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.AppDestination
 import com.example.domain.DateUtils
 import com.example.domain.UiStrings
+import com.example.ui.components.AccountAuthDialog
 import com.example.ui.components.AddEditStudentDialog
 import com.example.ui.components.ImportPreviewDialog
 import com.example.ui.components.SaveStatusPill
+import com.example.ui.components.SyncStatusPill
+import com.example.ui.screens.AdminOverviewScreen
+import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.BackupCenterScreen
 import com.example.ui.screens.DailySheetScreen
 import com.example.ui.screens.DashboardScreen
@@ -101,6 +107,7 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
 
   var showQuickAddStudent by remember { mutableStateOf(false) }
   var showMoreSheet by remember { mutableStateOf(false) }
+  var showAuthDialog by remember { mutableStateOf(false) }
   var pendingExcelRange by remember { mutableStateOf<Pair<String, String>?>(null) }
   var pendingCsvExport by remember { mutableStateOf<PendingCsvExport?>(null) }
 
@@ -203,17 +210,19 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
   val compactPrimaryItems = remember(allNavItems) {
     listOf(
       allNavItems[0], // Dashboard
-      allNavItems[1], // Daily Sheet
-      allNavItems[2], // Matrix
-      allNavItems[4], // Students
+      allNavItems[2], // Daily Sheet
+      allNavItems[3], // Matrix
+      allNavItems[5], // Students
     )
   }
   val compactMoreItems = remember(allNavItems) {
     listOf(
-      allNavItems[3], // Separated Lists
-      allNavItems[5], // Reports
-      allNavItems[6], // Backup Center
-      allNavItems[7], // Settings
+      allNavItems[1], // Admin Overview
+      allNavItems[4], // Separated Lists
+      allNavItems[6], // Admin Panel
+      allNavItems[7], // Reports
+      allNavItems[8], // Backup Center
+      allNavItems[9], // Settings
     )
   }
 
@@ -235,10 +244,16 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 )
               },
               actions = {
+                SyncStatusPill(
+                  health = state.health,
+                  session = state.session,
+                  onClick = { showAuthDialog = true },
+                  modifier = Modifier.padding(end = 6.dp),
+                )
                 SaveStatusPill(
                   health = state.health,
                   strings = strings,
-                  modifier = Modifier.padding(end = 12.dp),
+                  modifier = Modifier.padding(end = 10.dp),
                 )
               },
               colors = TopAppBarDefaults.topAppBarColors(
@@ -319,6 +334,19 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onNavigate = viewModel::navigateTo,
                 onOpenAddStudent = { showQuickAddStudent = true },
                 onCreateBackup = viewModel::createBackupNow,
+              )
+              AppDestination.ADMIN_OVERVIEW -> AdminOverviewScreen(
+                state = state,
+                onSelectDate = viewModel::selectDate,
+                onSyncNow = viewModel::syncNow,
+              )
+              AppDestination.ADMIN_PANEL -> AdminPanelScreen(
+                state = state,
+                onSaveRoom = viewModel::saveRoom,
+                onDeleteRoom = viewModel::deleteRoom,
+                onUpdateTeacherRole = viewModel::updateTeacherRole,
+                onCreateAssignment = viewModel::createAssignment,
+                onDeleteAssignment = viewModel::deleteAssignment,
               )
               AppDestination.DAILY_SHEET -> DailySheetScreen(
                 state = state,
@@ -443,16 +471,35 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
           onConfirm = viewModel::confirmImportStudents,
         )
       }
+
+      if (showAuthDialog) {
+        AccountAuthDialog(
+          session = state.session,
+          health = state.health,
+          authLoading = state.authLoading,
+          authError = state.authError,
+          onDismiss = {
+            viewModel.clearAuthError()
+            showAuthDialog = false
+          },
+          onSignIn = viewModel::signIn,
+          onSignUpTeacher = viewModel::signUpTeacher,
+          onSyncNow = viewModel::syncNow,
+          onSignOut = viewModel::signOut,
+        )
+      }
     }
   }
 }
 
 private fun buildAllNavItems(strings: UiStrings): List<NavItem> = listOf(
   NavItem(AppDestination.DASHBOARD, strings.navDashboard, Icons.Default.Dashboard),
+  NavItem(AppDestination.ADMIN_OVERVIEW, "Dorm Overview", Icons.Default.SupervisorAccount),
   NavItem(AppDestination.DAILY_SHEET, strings.navDaily, Icons.Default.PlaylistAddCheck),
   NavItem(AppDestination.EXCEL_MATRIX, strings.navMatrix, Icons.Default.TableChart),
   NavItem(AppDestination.SEPARATED_LISTS, strings.navLists, Icons.Default.FormatListBulleted),
   NavItem(AppDestination.STUDENTS, strings.navStudents, Icons.Default.Groups),
+  NavItem(AppDestination.ADMIN_PANEL, "Admin Panel", Icons.Default.AdminPanelSettings),
   NavItem(AppDestination.REPORTS, strings.navReports, Icons.Default.Assessment),
   NavItem(AppDestination.BACKUP_CENTER, strings.navBackup, Icons.Default.Backup),
   NavItem(AppDestination.SETTINGS, strings.navSettings, Icons.Default.Settings),
@@ -460,10 +507,12 @@ private fun buildAllNavItems(strings: UiStrings): List<NavItem> = listOf(
 
 private fun labelForDestination(dest: AppDestination, strings: UiStrings): String = when (dest) {
   AppDestination.DASHBOARD -> strings.appTitle
+  AppDestination.ADMIN_OVERVIEW -> "Dormitory Overview"
   AppDestination.DAILY_SHEET -> strings.navDaily
   AppDestination.EXCEL_MATRIX -> strings.navMatrix
   AppDestination.SEPARATED_LISTS -> strings.navLists
   AppDestination.STUDENTS -> strings.navStudents
+  AppDestination.ADMIN_PANEL -> "Admin Panel"
   AppDestination.REPORTS -> strings.navReports
   AppDestination.BACKUP_CENTER -> strings.navBackup
   AppDestination.SETTINGS -> strings.navSettings

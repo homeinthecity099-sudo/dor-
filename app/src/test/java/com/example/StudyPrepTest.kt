@@ -155,4 +155,103 @@ class StudyPrepTest {
     assertFalse(preview.candidates[1].isDuplicate)
     assertTrue(preview.candidates[1].selectedForImport)
   }
+
+  @Test
+  fun teacherAssignmentScopingRestrictsUnauthorizedStudents() {
+    val s1 = StudentEntity(id = 1, studentCode = "ST-001", fullName = "Алиев Фирдавс", gradeClass = "10A", groupName = "G1", room = "204", dateAdded = "2026-12-22", remoteId = "uuid-1")
+    val s2 = StudentEntity(id = 2, studentCode = "ST-002", fullName = "Раҳимова Мадина", gradeClass = "9B", groupName = "G2", room = "108", dateAdded = "2026-12-22", remoteId = "uuid-2")
+    val s3 = StudentEntity(id = 3, studentCode = "ST-003", fullName = "Каримов Сайид", gradeClass = "11A", groupName = "G3", room = "305", dateAdded = "2026-12-22", remoteId = "uuid-3")
+    val assignments = listOf(
+      com.example.data.CachedAssignmentEntity(id = "a1", teacherId = "t1", gradeClass = "10A"),
+      com.example.data.CachedAssignmentEntity(id = "a2", teacherId = "t1", studentRemoteId = "uuid-3"),
+    )
+    val allowedT1 = AttendanceCalculator.filterStudentsForTeacher(listOf(s1, s2, s3), assignments, "t1")
+    assertEquals(listOf(1L, 3L), allowedT1.map { it.id })
+    val allowedUnassigned = AttendanceCalculator.filterStudentsForTeacher(listOf(s1, s2, s3), assignments, "t_other")
+    assertTrue(allowedUnassigned.isEmpty())
+  }
+
+  @Test
+  fun adminOverviewIncludesUnmarkedAndTeacherAttribution() {
+    val s1 = StudentEntity(id = 1, studentCode = "ST-001", fullName = "Алиев Фирдавс", gradeClass = "10A", room = "204", dateAdded = "2026-12-22")
+    val s2 = StudentEntity(id = 2, studentCode = "ST-002", fullName = "Раҳимова Мадина", gradeClass = "9B", room = "108", dateAdded = "2026-12-22")
+    val records = listOf(
+      AttendanceEntity(
+        studentId = 1, date = "2026-12-22", shift = 1, period = 1, status = "A",
+        reason = "Unexcused", recordedById = "t1", recordedByName = "Устод Рустам",
+      )
+    )
+    val rows = AttendanceCalculator.buildAdminOverviewRows("2026-12-22", listOf(s1, s2), records)
+    assertEquals(2, rows.size)
+    assertEquals(AttendanceStatus.ABSENT, rows[0].status)
+    assertEquals("Устод Рустам", rows[0].teacherName)
+    assertEquals(AttendanceStatus.UNMARKED, rows[1].status)
+    assertEquals("Раҳимова Мадина", rows[1].student.fullName)
+  }
+
+  @Test
+  fun supabaseIsoTimestampHandlesMicroseconds() {
+    val parsed = com.example.cloud.SupabaseClient.parseIsoTimestamp("2026-12-22T15:30:45.123456+00:00")
+    assertTrue(parsed > 0L)
+    val formatted = com.example.cloud.SupabaseClient.formatIsoTimestamp(parsed)
+    assertTrue(formatted.startsWith("2026-12-22T15:30:45.123Z"))
+  }
+
+  @Test
+  fun roomMigration1To2PreservesExistingRecords() {
+    val dbName = "migration_test_${System.currentTimeMillis()}.db"
+    val file = context.getDatabasePath(dbName)
+    file.parentFile?.mkdirs()
+    val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null)
+    rawDb.execSQL(
+      "CREATE TABLE students (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, studentCode TEXT NOT NULL, fullName TEXT NOT NULL, gradeClass TEXT NOT NULL, groupName TEXT NOT NULL, room TEXT NOT NULL, dateAdded TEXT NOT NULL, isArchived INTEGER NOT NULL, notes TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL)"
+    )
+    rawDb.execSQL(
+      "CREATE UNIQUE INDEX index_students_studentCode ON students (studentCode)"
+    )
+    rawDb.execSQL(
+      "CREATE INDEX index_students_fullName_gradeClass_room ON students (fullName, gradeClass, room)"
+    )
+    rawDb.execSQL(
+      "INSERT INTO students (studentCode, fullName, gradeClass, groupName, room, dateAdded, isArchived, notes, createdAt, updatedAt) VALUES ('ST-900', 'Юсупов Беҳрӯз', '10B', 'G1', '202', '2026-12-20', 0, 'legacy', 1000, 1000)"
+    )
+    rawDb.execSQL(
+      "CREATE TABLE attendance (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, studentId INTEGER NOT NULL, date TEXT NOT NULL, shift INTEGER NOT NULL, period INTEGER NOT NULL, status TEXT NOT NULL, lateMinutes INTEGER NOT NULL, reason TEXT NOT NULL, notes TEXT NOT NULL, updatedAt INTEGER NOT NULL, FOREIGN KEY(studentId) REFERENCES students(id) ON UPDATE NO ACTION ON DELETE CASCADE)"
+    )
+    rawDb.execSQL("CREATE UNIQUE INDEX index_attendance_studentId_date_shift_period ON attendance (studentId, date, shift, period)")
+    rawDb.execSQL("CREATE INDEX index_attendance_date_shift ON attendance (date, shift)")
+    rawDb.execSQL("CREATE INDEX index_attendance_studentId ON attendance (studentId)")
+    rawDb.execSQL("INSERT INTO attendance (studentId, date, shift, period, status, lateMinutes, reason, notes, updatedAt) VALUES (1, '2026-12-20', 1, 1, 'P', 0, '', '', 2000)")
+    rawDb.execSQL("CREATE TABLE session_dates (date TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL, createdAt INTEGER NOT NULL)")
+    rawDb.execSQL(
+      "CREATE TABLE settings (id INTEGER PRIMARY KEY NOT NULL, schoolName TEXT NOT NULL, teacherName TEXT NOT NULL, shift1Label TEXT NOT NULL, shift1Start TEXT NOT NULL, shift1End TEXT NOT NULL, shift2Label TEXT NOT NULL, shift2Start TEXT NOT NULL, shift2End TEXT NOT NULL, attnUnexcusedAbsences INTEGER NOT NULL, attnLateCount INTEGER NOT NULL, attnLateMinutes INTEGER NOT NULL, critUnexcusedAbsences INTEGER NOT NULL, critAbsencesForCombo INTEGER NOT NULL, critLateForCombo INTEGER NOT NULL, critLateMinutes INTEGER NOT NULL, language TEXT NOT NULL, themeMode TEXT NOT NULL, backupFolderUri TEXT NOT NULL, lastSavedAt INTEGER NOT NULL, lastAutoBackupDate TEXT NOT NULL)"
+    )
+    rawDb.execSQL(
+      "CREATE TABLE backup_logs (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, fileName TEXT NOT NULL, filePath TEXT NOT NULL, createdAt INTEGER NOT NULL, type TEXT NOT NULL, studentCount INTEGER NOT NULL, attendanceCount INTEGER NOT NULL, sizeBytes INTEGER NOT NULL, note TEXT NOT NULL)"
+    )
+    rawDb.execSQL(
+      "CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, timestamp INTEGER NOT NULL, date TEXT NOT NULL, shift INTEGER NOT NULL, period INTEGER NOT NULL, studentId INTEGER NOT NULL, studentName TEXT NOT NULL, action TEXT NOT NULL, previousStatus TEXT NOT NULL, newStatus TEXT NOT NULL, detail TEXT NOT NULL)"
+    )
+    rawDb.execSQL("CREATE INDEX index_audit_logs_timestamp ON audit_logs (timestamp)")
+    rawDb.execSQL("CREATE INDEX index_audit_logs_date ON audit_logs (date)")
+    rawDb.version = 1
+    rawDb.close()
+
+    val migrated = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+      .addMigrations(AppDatabase.MIGRATION_1_2)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val students = kotlinx.coroutines.runBlocking { migrated.studentDao().getAllOnce() }
+      val attendance = kotlinx.coroutines.runBlocking { migrated.attendanceDao().getAllOnce() }
+      assertEquals(1, students.size)
+      assertEquals("Юсупов Беҳрӯз", students.first().fullName)
+      assertEquals("PENDING", students.first().syncState)
+      assertEquals(1, attendance.size)
+      assertEquals("P", attendance.first().status)
+    } finally {
+      migrated.close()
+      file.delete()
+    }
+  }
 }

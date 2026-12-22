@@ -55,14 +55,30 @@ enum class ReportRange {
 
 enum class AppDestination {
   DASHBOARD,
+  ADMIN_OVERVIEW,
   DAILY_SHEET,
   EXCEL_MATRIX,
   SEPARATED_LISTS,
   STUDENTS,
+  ADMIN_PANEL,
   REPORTS,
   BACKUP_CENTER,
   SETTINGS,
 }
+
+data class AdminOverviewRow(
+  val student: StudentEntity,
+  val date: String,
+  val shift: Int,
+  val period: Int,
+  val status: AttendanceStatus,
+  val lateMinutes: Int,
+  val reason: String,
+  val notes: String,
+  val teacherId: String,
+  val teacherName: String,
+  val syncState: String,
+)
 
 data class AttendanceKey(
   val studentId: Long,

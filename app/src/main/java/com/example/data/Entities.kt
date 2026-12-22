@@ -5,6 +5,12 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+object SyncStates {
+  const val PENDING = "PENDING"
+  const val SYNCED = "SYNCED"
+  const val ERROR = "ERROR"
+}
+
 @Entity(
   tableName = "students",
   indices = [
@@ -24,6 +30,8 @@ data class StudentEntity(
   val notes: String = "",
   val createdAt: Long = System.currentTimeMillis(),
   val updatedAt: Long = System.currentTimeMillis(),
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
 )
 
 @Entity(
@@ -53,6 +61,10 @@ data class AttendanceEntity(
   val reason: String = "",
   val notes: String = "",
   val updatedAt: Long = System.currentTimeMillis(),
+  val remoteId: String? = null,
+  val recordedById: String = "",
+  val recordedByName: String = "",
+  val syncState: String = SyncStates.PENDING,
 )
 
 @Entity(tableName = "session_dates")
@@ -85,6 +97,8 @@ data class SettingsEntity(
   val backupFolderUri: String = "",
   val lastSavedAt: Long = 0L,
   val lastAutoBackupDate: String = "",
+  val lastSyncedAt: Long = 0L,
+  val lastSyncError: String = "",
 )
 
 @Entity(tableName = "backup_logs")
@@ -116,4 +130,37 @@ data class AuditLogEntity(
   val previousStatus: String = "",
   val newStatus: String = "",
   val detail: String = "",
+)
+
+@Entity(tableName = "cached_profiles")
+data class CachedProfileEntity(
+  @PrimaryKey val id: String,
+  val email: String,
+  val fullName: String,
+  val role: String = "teacher",
+  val isActive: Boolean = true,
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+  tableName = "cached_rooms",
+  indices = [Index(value = ["roomNumber"], unique = true)],
+)
+data class CachedRoomEntity(
+  @PrimaryKey val id: String,
+  val roomNumber: String,
+  val floor: String = "",
+  val capacity: Int = 4,
+  val notes: String = "",
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "cached_assignments")
+data class CachedAssignmentEntity(
+  @PrimaryKey val id: String,
+  val teacherId: String,
+  val studentRemoteId: String? = null,
+  val groupName: String = "",
+  val gradeClass: String = "",
+  val room: String = "",
 )

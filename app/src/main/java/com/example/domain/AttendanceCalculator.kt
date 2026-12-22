@@ -347,4 +347,99 @@ object AttendanceCalculator {
     if (fallbackDate.isNotBlank()) set.add(fallbackDate)
     return set.sorted()
   }
+
+  /**
+   * Filters students to only those assigned to a Teacher (by direct student ID, group, class, or room).
+   * If a Teacher has zero assignments yet, returns emptyList() so unauthorized records are never exposed.
+   */
+  fun filterStudentsForTeacher(
+    students: List<StudentEntity>,
+    assignments: List<com.example.data.CachedAssignmentEntity>,
+    teacherId: String,
+  ): List<StudentEntity> {
+    val mine = assignments.filter { it.teacherId == teacherId }
+    if (mine.isEmpty()) return emptyList()
+    return students.filter { st ->
+      mine.any { a ->
+        (!a.studentRemoteId.isNullOrBlank() && a.studentRemoteId == st.remoteId) ||
+          (a.groupName.isNotBlank() && a.groupName.trim().equals(st.groupName.trim(), ignoreCase = true)) ||
+          (a.gradeClass.isNotBlank() && a.gradeClass.trim().equals(st.gradeClass.trim(), ignoreCase = true)) ||
+          (a.room.isNotBlank() && a.room.trim().equals(st.room.trim(), ignoreCase = true))
+      }
+    }
+  }
+
+  /**
+   * Builds the complete dormitory overview for Admin showing EVERY active student's
+   * attendance across all periods (including Unmarked students!).
+   */
+  fun buildAdminOverviewRows(
+    date: String,
+    activeStudents: List<StudentEntity>,
+    allRecords: List<AttendanceEntity>,
+    shiftFilter: Int? = null,
+    periodFilter: Int? = null,
+  ): List<AdminOverviewRow> {
+    val attMap = buildAttendanceMap(allRecords.filter { it.date == date })
+    val shifts = if (shiftFilter != null) listOf(shiftFilter) else listOf(1, 2)
+    val periods = if (periodFilter != null) listOf(periodFilter) else listOf(1, 2, 3)
+
+    val rows = mutableListOf<AdminOverviewRow>()
+    for (student in activeStudents) {
+      var anyMarked = false
+      for (shift in shifts) {
+        for (period in periods) {
+          val rec = attMap[AttendanceKey(student.id, date, shift, period)]
+          if (rec != null && AttendanceStatus.fromCode(rec.status) != AttendanceStatus.UNMARKED) {
+            anyMarked = true
+            rows.add(
+              AdminOverviewRow(
+                student = student,
+                date = date,
+                shift = shift,
+                period = period,
+                status = AttendanceStatus.fromCode(rec.status),
+                lateMinutes = rec.lateMinutes,
+                reason = rec.reason,
+                notes = rec.notes,
+                teacherId = rec.recordedById,
+                teacherName = rec.recordedByName,
+                syncState = rec.syncState,
+              )
+            )
+          }
+        }
+      }
+      if (!anyMarked) {
+        rows.add(
+          AdminOverviewRow(
+            student = student,
+            date = date,
+            shift = shiftFilter ?: 1,
+            period = periodFilter ?: 1,
+            status = AttendanceStatus.UNMARKED,
+            lateMinutes = 0,
+            reason = "",
+            notes = "",
+            teacherId = "",
+            teacherName = "",
+            syncState = "PENDING",
+          )
+        )
+      }
+    }
+    return rows.sortedWith(
+      compareBy<AdminOverviewRow> {
+        when (it.status) {
+          AttendanceStatus.ABSENT -> 0
+          AttendanceStatus.LATE -> 1
+          AttendanceStatus.SICK -> 2
+          AttendanceStatus.EXCUSED -> 3
+          AttendanceStatus.LEAVE -> 4
+          AttendanceStatus.UNMARKED -> 5
+          AttendanceStatus.PRESENT -> 6
+        }
+      }.thenBy { it.student.fullName }.thenBy { it.shift }.thenBy { it.period }
+    )
+  }
 }

@@ -42,6 +42,9 @@ class StudyPrepRepository(
   val settings: Flow<SettingsEntity> = settingsDao.observe().map { it ?: SettingsEntity() }
   val backupLogs: Flow<List<BackupLogEntity>> = backupLogDao.observeAll()
   val auditLogs: Flow<List<AuditLogEntity>> = auditLogDao.observeRecent()
+  val cachedProfiles: Flow<List<CachedProfileEntity>> = database.cachedProfileDao().observeAll()
+  val cachedRooms: Flow<List<CachedRoomEntity>> = database.cachedRoomDao().observeAll()
+  val cachedAssignments: Flow<List<CachedAssignmentEntity>> = database.cachedAssignmentDao().observeAll()
 
   private val backupDir: File = File(context.applicationContext.filesDir, "backups").apply { mkdirs() }
 
@@ -126,6 +129,8 @@ class StudyPrepRepository(
     lateMinutes: Int = 0,
     reason: String = "",
     notes: String = "",
+    recordedById: String = "",
+    recordedByName: String = "",
   ): Result<Unit> {
     return runWriteTransaction {
       val previous = attendanceDao.getRecord(student.id, date, shift, period)
@@ -153,6 +158,10 @@ class StudyPrepRepository(
             reason = reason.trim(),
             notes = notes.trim(),
             updatedAt = System.currentTimeMillis(),
+            remoteId = previous?.remoteId,
+            recordedById = recordedById.ifBlank { previous?.recordedById.orEmpty() },
+            recordedByName = recordedByName.ifBlank { previous?.recordedByName.orEmpty() },
+            syncState = SyncStates.PENDING,
           )
         )
       }
@@ -179,6 +188,8 @@ class StudyPrepRepository(
     students: List<StudentEntity>,
     date: String,
     shift: Int,
+    recordedById: String = "",
+    recordedByName: String = "",
   ): Result<Int> {
     val eligible = students.filter { !it.isArchived }
     if (eligible.isEmpty()) return Result.success(0)
@@ -216,6 +227,10 @@ class StudyPrepRepository(
               reason = "",
               notes = prev?.notes.orEmpty(),
               updatedAt = now,
+              remoteId = prev?.remoteId,
+              recordedById = recordedById.ifBlank { prev?.recordedById.orEmpty() },
+              recordedByName = recordedByName.ifBlank { prev?.recordedByName.orEmpty() },
+              syncState = SyncStates.PENDING,
             )
           )
         }
@@ -319,7 +334,7 @@ class StudyPrepRepository(
       if (otherWithCode != null && otherWithCode.id != student.id) {
         error("Student ID '${student.studentCode}' is already used by ${otherWithCode.fullName}.")
       }
-      studentDao.update(student.copy(updatedAt = System.currentTimeMillis()))
+      studentDao.update(student.copy(updatedAt = System.currentTimeMillis(), syncState = SyncStates.PENDING))
       auditLogDao.insert(
         AuditLogEntity(
           date = DateUtils.today(),

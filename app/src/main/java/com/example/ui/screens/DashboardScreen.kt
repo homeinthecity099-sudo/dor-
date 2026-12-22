@@ -260,6 +260,9 @@ fun DashboardScreen(
     // Secondary Shortcuts
     item {
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = { onNavigate(AppDestination.ADMIN_OVERVIEW) }, modifier = Modifier.weight(1f).testTag("dash_admin_overview_button")) {
+          Text("Dorm Overview", maxLines = 1)
+        }
         OutlinedButton(onClick = { onNavigate(AppDestination.EXCEL_MATRIX) }, modifier = Modifier.weight(1f)) {
           Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(6.dp))
@@ -267,7 +270,7 @@ fun DashboardScreen(
         }
         OutlinedButton(onClick = onCreateBackup, modifier = Modifier.weight(1f)) {
           Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(6.dp))
+          Spacer(Modifier.width(4.dp))
           Text("Backup", maxLines = 1)
         }
       }
