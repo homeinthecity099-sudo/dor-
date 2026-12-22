@@ -1,0 +1,6 @@
+{
+  "name": "Study Prep Attendance",
+  "description": "Offline dormitory evening study preparation attendance system with permanent SQLite storage, Excel matrix export, warning indicators, reports, and automatic backups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
