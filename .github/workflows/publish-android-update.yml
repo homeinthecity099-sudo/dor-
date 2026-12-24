@@ -61,7 +61,7 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Decode existing upload keystore from Secrets
+      - name: Decode permanent release keystore (alias upload) from Secrets
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
@@ -73,8 +73,10 @@ jobs:
           test -n "${KEY_PASSWORD}" || { echo "::error::Missing secret ANDROID_KEY_PASSWORD"; exit 1; }
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${RUNNER_TEMP}/upload-keystore.jks"
           chmod 600 "${RUNNER_TEMP}/upload-keystore.jks"
-          keytool -list -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "${STORE_PASSWORD}" -alias upload >/dev/null \
-            || { echo "::error::Keystore must contain alias 'upload' matching app/build.gradle.kts signingConfigs.release"; exit 1; }
+          ENTRY_INFO="$(keytool -list -v -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "${STORE_PASSWORD}" -alias upload)" \
+            || { echo "::error::Permanent release keystore must contain alias 'upload' matching app/build.gradle.kts signingConfigs.release"; exit 1; }
+          printf '%s\n' "${ENTRY_INFO}" | grep -q 'Entry type: PrivateKeyEntry' \
+            || { echo "::error::Alias 'upload' must be a PrivateKeyEntry capable of signing APKs"; exit 1; }
 
       - name: Build signed Release APK
         env:
@@ -83,17 +85,33 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease --stacktrace
 
-      - name: Verify APK integrity and extract metadata
+      - name: Verify APK integrity, certificate pin, and extract metadata
         id: meta
         env:
           CONFIRM_VERSION_CODE: ${{ inputs.confirm_version_code }}
+          EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 || secrets.EXPECTED_CERT_SHA256 }}
         run: |
           set -euo pipefail
           APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
           test -n "${APK_PATH}" && test -f "${APK_PATH}" || { echo "::error::Signed release APK not found"; exit 1; }
 
           BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          "${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "${APK_PATH}"
+          CERT_OUTPUT="$("${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "${APK_PATH}")"
+          printf '%s\n' "${CERT_OUTPUT}"
+
+          CERT_SHA256="$(printf '%s\n' "${CERT_OUTPUT}" | sed -n 's/.*Signer #1 certificate SHA-256 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          test -n "${CERT_SHA256}" || { echo "::error::Could not extract APK signing certificate SHA-256 digest"; exit 1; }
+
+          if [ -n "${EXPECTED_CERT_SHA256}" ]; then
+            NORM_EXPECTED="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+            if [ "${CERT_SHA256}" != "${NORM_EXPECTED}" ]; then
+              echo "::error::Signing certificate mismatch! Refusing to publish. Expected ${NORM_EXPECTED} but APK is signed with ${CERT_SHA256}."
+              exit 1
+            fi
+            echo "Verified signing certificate matches pinned EXPECTED_CERT_SHA256."
+          else
+            echo "::notice::Set repository variable EXPECTED_CERT_SHA256=${CERT_SHA256} to block accidental publishing with a different keystore."
+          fi
 
           BADGING="$("${BUILD_TOOLS_DIR}/aapt2" dump badging "${APK_PATH}")"
           PKG_NAME="$(printf '%s\n' "${BADGING}" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
@@ -120,8 +138,17 @@ jobs:
             echo "version_code=${VERSION_CODE}"
             echo "version_name=${VERSION_NAME}"
             echo "sha256=${SHA256}"
+            echo "cert_sha256=${CERT_SHA256}"
             echo "file_size=${FILE_SIZE}"
           } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Published Release Summary"
+            echo "- **Version:** \`v${VERSION_NAME}\` (code \`${VERSION_CODE}\`)"
+            echo "- **Keystore Alias:** \`upload\`"
+            echo "- **Signing Cert SHA-256:** \`${CERT_SHA256}\`"
+            echo "- **APK SHA-256:** \`${SHA256}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload verified APK and publish release metadata to Supabase
         env:

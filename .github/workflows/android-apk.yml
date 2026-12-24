@@ -1,8 +1,6 @@
-name: Build Study Prep Attendance APK
+name: Build Debug APK (Testing Only)
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
