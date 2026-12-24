@@ -41,6 +41,24 @@ class SessionStore(context: Context) {
     _session.value = null
   }
 
+  fun savePkceRecoveryState(verifier: String, email: String) {
+    prefs.edit()
+      .putString(KEY_PKCE_VERIFIER, verifier)
+      .putString(KEY_RECOVERY_EMAIL, email)
+      .apply()
+  }
+
+  fun getPkceVerifier(): String? = prefs.getString(KEY_PKCE_VERIFIER, null)?.takeIf { it.isNotBlank() }
+
+  fun getPendingRecoveryEmail(): String = prefs.getString(KEY_RECOVERY_EMAIL, "").orEmpty()
+
+  fun clearPkceRecoveryState() {
+    prefs.edit()
+      .remove(KEY_PKCE_VERIFIER)
+      .remove(KEY_RECOVERY_EMAIL)
+      .apply()
+  }
+
   private fun readFromPrefs(): UserSession? {
     val uid = prefs.getString(KEY_USER_ID, null) ?: return null
     val token = prefs.getString(KEY_ACCESS_TOKEN, null) ?: return null
@@ -50,7 +68,7 @@ class SessionStore(context: Context) {
       email = prefs.getString(KEY_EMAIL, "").orEmpty(),
       fullName = prefs.getString(KEY_FULL_NAME, "").orEmpty(),
       role = UserRole.fromDb(prefs.getString(KEY_ROLE, "teacher")),
-      isActive = prefs.getBoolean(KEY_ACTIVE, true),
+      isActive = prefs.getBoolean(KEY_ACTIVE, false),
       accessToken = token,
       refreshToken = refresh,
       expiresAtEpochSeconds = prefs.getLong(KEY_EXPIRES_AT, 0L),
@@ -67,5 +85,7 @@ class SessionStore(context: Context) {
     private const val KEY_ACCESS_TOKEN = "access_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at"
+    private const val KEY_PKCE_VERIFIER = "pkce_recovery_verifier"
+    private const val KEY_RECOVERY_EMAIL = "pkce_recovery_email"
   }
 }

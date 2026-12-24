@@ -18,8 +18,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     CachedProfileEntity::class,
     CachedRoomEntity::class,
     CachedAssignmentEntity::class,
+    PendingDeletionEntity::class,
+    CachedServerAuditEntity::class,
   ],
-  version = 2,
+  version = 3,
   exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -32,6 +34,8 @@ abstract class AppDatabase : RoomDatabase() {
   abstract fun cachedProfileDao(): CachedProfileDao
   abstract fun cachedRoomDao(): CachedRoomDao
   abstract fun cachedAssignmentDao(): CachedAssignmentDao
+  abstract fun pendingDeletionDao(): PendingDeletionDao
+  abstract fun cachedServerAuditDao(): CachedServerAuditDao
 
   companion object {
     const val DB_NAME = "study_prep_attendance.db"
@@ -96,6 +100,55 @@ abstract class AppDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Non-destructive migration adding offline attendance deletion tombstones and
+     * cached server-side audit history without altering any existing v2 records.
+     */
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `pending_deletions` (
+            `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            `studentId` INTEGER NOT NULL,
+            `studentRemoteId` TEXT NOT NULL,
+            `date` TEXT NOT NULL,
+            `shift` INTEGER NOT NULL,
+            `period` INTEGER NOT NULL,
+            `clientUpdatedAt` INTEGER NOT NULL,
+            `reason` TEXT NOT NULL
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          "CREATE UNIQUE INDEX IF NOT EXISTS `index_pending_deletions_studentId_date_shift_period` " +
+            "ON `pending_deletions` (`studentId`, `date`, `shift`, `period`)"
+        )
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `cached_server_audit` (
+            `id` TEXT NOT NULL,
+            `eventTime` INTEGER NOT NULL,
+            `date` TEXT NOT NULL,
+            `shift` INTEGER NOT NULL,
+            `period` INTEGER NOT NULL,
+            `studentName` TEXT NOT NULL,
+            `actorName` TEXT NOT NULL,
+            `action` TEXT NOT NULL,
+            `previousStatus` TEXT NOT NULL,
+            `newStatus` TEXT NOT NULL,
+            `detail` TEXT NOT NULL,
+            PRIMARY KEY(`id`)
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_cached_server_audit_eventTime` " +
+            "ON `cached_server_audit` (`eventTime`)"
+        )
+      }
+    }
+
     @Volatile private var instance: AppDatabase? = null
 
     fun getInstance(context: Context): AppDatabase {
@@ -105,7 +158,7 @@ abstract class AppDatabase : RoomDatabase() {
           AppDatabase::class.java,
           DB_NAME,
         )
-          .addMigrations(MIGRATION_1_2)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
           // Never allow destructive fallback — existing attendance records must never be wiped!
           .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
           .build()

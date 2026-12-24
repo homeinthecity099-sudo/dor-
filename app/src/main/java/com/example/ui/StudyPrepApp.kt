@@ -75,6 +75,7 @@ import com.example.ui.components.AddEditStudentDialog
 import com.example.ui.components.ImportPreviewDialog
 import com.example.ui.components.SaveStatusPill
 import com.example.ui.components.SyncStatusPill
+import com.example.ui.components.UpdateDialog
 import com.example.ui.screens.AdminOverviewScreen
 import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.BackupCenterScreen
@@ -82,6 +83,7 @@ import com.example.ui.screens.DailySheetScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ExcelMatrixScreen
 import com.example.ui.screens.ReportsScreen
+import com.example.ui.screens.ResetPasswordScreen
 import com.example.ui.screens.SeparatedListsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudentsScreen
@@ -114,6 +116,12 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
   LaunchedEffect(Unit) {
     viewModel.messages.collect { msg ->
       snackbarHostState.showSnackbar(msg)
+    }
+  }
+
+  LaunchedEffect(state.authDialogOpenSignal) {
+    if (state.authDialogOpenSignal > 0L) {
+      showAuthDialog = true
     }
   }
 
@@ -182,6 +190,12 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
     }
   }
 
+  val unknownSourcesLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.StartActivityForResult()
+  ) {
+    viewModel.retryInstallAfterUnknownSourcesSettings()
+  }
+
   fun launchExcelExport(start: String, end: String) {
     pendingExcelRange = start to end
     exportExcelLauncher.launch("StudyPrep_${start}_to_$end.xlsx")
@@ -202,7 +216,11 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
 
   // Handle system back from secondary screens
   BackHandler(enabled = state.destination != AppDestination.DASHBOARD) {
-    viewModel.navigateTo(AppDestination.DASHBOARD)
+    if (state.destination == AppDestination.RESET_PASSWORD) {
+      viewModel.closeResetPasswordScreen()
+    } else {
+      viewModel.navigateTo(AppDestination.DASHBOARD)
+    }
   }
 
   val strings = state.strings
@@ -415,6 +433,13 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 state = state,
                 onSaveSettings = viewModel::saveSettings,
                 onSelectBackupFolder = { selectBackupFolderLauncher.launch(null) },
+                onCheckForUpdates = { viewModel.checkForUpdates(userInitiated = true) },
+              )
+              AppDestination.RESET_PASSWORD -> ResetPasswordScreen(
+                resetState = state.passwordReset,
+                onSubmitReset = viewModel::submitPasswordReset,
+                onRequestNewLink = viewModel::requestNewLinkFromReset,
+                onBack = viewModel::closeResetPasswordScreen,
               )
             }
           }
@@ -478,16 +503,44 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
           health = state.health,
           authLoading = state.authLoading,
           authError = state.authError,
+          authSuccess = state.authSuccess,
+          initialForgotMode = state.openAuthDialogForgotMode,
+          initialEmail = state.passwordReset.email,
           onDismiss = {
             viewModel.clearAuthError()
             showAuthDialog = false
           },
+          onClearMessages = viewModel::clearAuthError,
           onSignIn = viewModel::signIn,
           onSignUpTeacher = viewModel::signUpTeacher,
+          onRequestPasswordReset = viewModel::requestPasswordReset,
+          onOpenResetScreen = { email, forCurrentUser ->
+            showAuthDialog = false
+            viewModel.clearAuthError()
+            viewModel.openResetPasswordScreen(email, forCurrentUser)
+          },
           onSyncNow = viewModel::syncNow,
           onSignOut = viewModel::signOut,
         )
       }
+
+      UpdateDialog(
+        updateState = state.updateState,
+        onStartDownload = viewModel::startUpdateDownload,
+        onInstallApk = viewModel::installReadyUpdate,
+        onOpenUnknownSourcesSettings = {
+          val intent = viewModel.getUnknownSourcesSettingsIntent()
+          if (intent != null) {
+            // Remove NEW_TASK when launching via ActivityResultContract so Android returns cleanly
+            intent.flags = intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK.inv()
+            unknownSourcesLauncher.launch(intent)
+          } else {
+            viewModel.retryInstallAfterUnknownSourcesSettings()
+          }
+        },
+        onRetryCheck = { viewModel.checkForUpdates(userInitiated = true) },
+        onDismiss = viewModel::dismissUpdateDialog,
+      )
     }
   }
 }
@@ -516,6 +569,7 @@ private fun labelForDestination(dest: AppDestination, strings: UiStrings): Strin
   AppDestination.REPORTS -> strings.navReports
   AppDestination.BACKUP_CENTER -> strings.navBackup
   AppDestination.SETTINGS -> strings.navSettings
+  AppDestination.RESET_PASSWORD -> "Reset Password"
 }
 
 private fun queryDisplayName(context: android.content.Context, uri: Uri): String? {

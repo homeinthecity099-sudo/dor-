@@ -17,7 +17,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -36,6 +38,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.Alignment
+import com.example.BuildConfig
+import com.example.cloud.AppUpdateUiState
 import com.example.data.SettingsEntity
 import com.example.ui.StudyPrepUiState
 
@@ -44,6 +50,7 @@ fun SettingsScreen(
   state: StudyPrepUiState,
   onSaveSettings: (SettingsEntity) -> Unit,
   onSelectBackupFolder: () -> Unit,
+  onCheckForUpdates: () -> Unit,
 ) {
   val strings = state.strings
   val s = state.settings
@@ -172,10 +179,57 @@ fun SettingsScreen(
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        OutlinedButton(onClick = onSelectBackupFolder) {
+        OutlinedButton(
+          onClick = onSelectBackupFolder,
+          modifier = Modifier.heightIn(min = 48.dp),
+        ) {
           Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(6.dp))
           Text(strings.selectBackupFolder)
+        }
+      }
+    }
+
+    // App Updates (Supabase private storage, no Google Play / Firebase)
+    item {
+      val updateState = state.updateState
+      val isChecking = updateState is AppUpdateUiState.Checking
+      val statusText = when (updateState) {
+        AppUpdateUiState.Idle -> "Check for new signed versions published for this school."
+        AppUpdateUiState.Checking -> "Checking Supabase for a newer version…"
+        is AppUpdateUiState.UpToDate -> "You are on the latest version."
+        is AppUpdateUiState.Available -> "Update available: v${updateState.release.versionName} (${updateState.release.versionCode})"
+        is AppUpdateUiState.Downloading -> "Downloading v${updateState.release.versionName} (${(updateState.progress * 100f).toInt()}%)…"
+        is AppUpdateUiState.Verifying -> "Verifying APK checksum and signing certificate…"
+        is AppUpdateUiState.ReadyToInstall -> "Verified update v${updateState.release.versionName} is ready to install."
+        is AppUpdateUiState.Error -> updateState.message
+      }
+      SettingsCard(title = "App Updates") {
+        Text(
+          text = "Installed version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+          style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+          text = statusText,
+          style = MaterialTheme.typography.bodySmall,
+          color = if (updateState is AppUpdateUiState.Error) {
+            MaterialTheme.colorScheme.error
+          } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+          },
+        )
+        OutlinedButton(
+          onClick = onCheckForUpdates,
+          enabled = !isChecking && updateState !is AppUpdateUiState.Downloading && updateState !is AppUpdateUiState.Verifying,
+          modifier = Modifier.heightIn(min = 48.dp).testTag("settings_check_updates_button"),
+        ) {
+          if (isChecking) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+          } else {
+            Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+          }
+          Spacer(Modifier.width(8.dp))
+          Text(if (isChecking) "Checking…" else "Check for Updates")
         }
       }
     }

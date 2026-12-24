@@ -10,7 +10,6 @@ import com.example.data.AppDatabase
 import com.example.data.AttendanceEntity
 import com.example.data.SessionDateEntity
 import com.example.data.SettingsEntity
-import com.example.data.StudentEntity
 import com.example.data.SyncStates
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -126,12 +125,20 @@ class SyncManager(
         val attendanceDao = database.attendanceDao()
         val sessionDateDao = database.sessionDateDao()
         val settingsDao = database.settingsDao()
+        val pendingDeletionDao = database.pendingDeletionDao()
 
-        // 0. Refresh own profile/role from server (server is source of truth for roles!)
+        // 0. Refresh own profile/role/approval state from server (server is source of truth!)
         supabase.fetchOwnProfile(session.accessToken, session.userId).getOrNull()?.let { prof ->
           sessionStore.updateProfile(prof.fullName, UserRole.fromDb(prof.role), prof.isActive)
         }
         val activeSession = sessionStore.getCurrent() ?: session
+
+        // Gate all cloud reads/writes when account is pending Admin approval or deactivated
+        if (!activeSession.isActive) {
+          val pendingMsg = "Account pending Admin approval. Local data remains available offline."
+          _status.value = _status.value.copy(isOnline = true, isSyncing = false, lastError = pendingMsg)
+          return@runCatching pendingMsg
+        }
 
         // 1. Push pending students (Admin only; teachers cannot create/edit master students per RLS)
         var pushedStudents = 0
@@ -170,9 +177,64 @@ class SyncManager(
           }
         }
 
-        // 3. Push pending local attendance via conflict-safe LWW RPC
+        // 3a. Push pending offline deletions (tombstones) via audited LWW RPC
+        var pushedDeletions = 0
+        var restoredConflicts = 0
+        val pendingDeletes = pendingDeletionDao.getAllOnce()
+        for (del in pendingDeletes) {
+          val delResult = supabase.deleteAttendanceViaRpc(
+            accessToken = activeSession.accessToken,
+            studentRemoteId = del.studentRemoteId,
+            date = del.date,
+            shift = del.shift,
+            period = del.period,
+            clientUpdatedAtMillis = del.clientUpdatedAt,
+            reason = del.reason,
+          )
+          if (delResult.isSuccess) {
+            val outcome = delResult.getOrThrow()
+            database.withTransaction {
+              pendingDeletionDao.deleteById(del.id)
+              if (outcome.conflict && outcome.winner != null) {
+                val w = outcome.winner
+                sessionDateDao.insertIgnore(SessionDateEntity(date = w.date))
+                attendanceDao.upsert(
+                  AttendanceEntity(
+                    id = 0L,
+                    studentId = del.studentId,
+                    date = w.date,
+                    shift = w.shift,
+                    period = w.period,
+                    status = w.status,
+                    lateMinutes = w.lateMinutes,
+                    reason = w.reason,
+                    notes = w.notes,
+                    updatedAt = w.clientUpdatedAtMillis,
+                    remoteId = w.id,
+                    recordedById = w.recordedById,
+                    recordedByName = w.recordedByName,
+                    syncState = SyncStates.SYNCED,
+                  )
+                )
+                restoredConflicts++
+              }
+            }
+            if (outcome.deleted) pushedDeletions++
+          }
+        }
+
+        // Snapshot remaining tombstones (e.g. deletions that failed temporarily due to transient errors)
+        val remainingDeletesBySlot = pendingDeletionDao.getAllOnce()
+          .associateBy { "${it.studentId}_${it.date}_${it.shift}_${it.period}" }
+
+        // 3b. Push pending local attendance via conflict-safe LWW RPC
         var pushedAttendance = 0
         for (att in attendanceDao.getPendingSync()) {
+          val slotKey = "${att.studentId}_${att.date}_${att.shift}_${att.period}"
+          val newerDelete = remainingDeletesBySlot[slotKey]
+          if (newerDelete != null && newerDelete.clientUpdatedAt >= att.updatedAt) {
+            continue
+          }
           val student = studentDao.getById(att.studentId) ?: continue
           val sRemoteId = student.remoteId ?: continue // skip until Admin uploads this student
           val rpcResult = supabase.upsertAttendanceViaRpc(activeSession.accessToken, sRemoteId, att)
@@ -203,6 +265,11 @@ class SyncManager(
         database.withTransaction {
           for (ra in remoteAttendance) {
             val student = studentDao.getByRemoteId(ra.studentRemoteId) ?: continue
+            val slotKey = "${student.id}_${ra.date}_${ra.shift}_${ra.period}"
+            val pendingDelete = remainingDeletesBySlot[slotKey]
+            if (pendingDelete != null && pendingDelete.clientUpdatedAt >= ra.clientUpdatedAtMillis) {
+              continue
+            }
             val local = attendanceDao.getRecord(student.id, ra.date, ra.shift, ra.period)
             val shouldOverwriteLocal = local == null ||
               (local.syncState == SyncStates.SYNCED && ra.clientUpdatedAtMillis >= local.updatedAt) ||
@@ -232,7 +299,7 @@ class SyncManager(
           }
         }
 
-        // 5. Pull rooms, assignments, and profiles (Admin pulls all profiles; Teacher pulls own assignments)
+        // 5. Pull rooms, assignments, server audit logs, and profiles
         supabase.fetchRooms(activeSession.accessToken).getOrNull()?.let { rooms ->
           database.withTransaction {
             database.cachedRoomDao().clearAll()
@@ -243,6 +310,12 @@ class SyncManager(
           database.withTransaction {
             database.cachedAssignmentDao().clearAll()
             database.cachedAssignmentDao().upsertAll(assignments)
+          }
+        }
+        supabase.fetchAuditLogs(activeSession.accessToken).getOrNull()?.let { auditRows ->
+          database.withTransaction {
+            database.cachedServerAuditDao().clearAll()
+            database.cachedServerAuditDao().upsertAll(auditRows)
           }
         }
         if (activeSession.role == UserRole.ADMIN) {
@@ -258,7 +331,13 @@ class SyncManager(
         val s = settingsDao.getOnce() ?: SettingsEntity()
         settingsDao.save(s.copy(lastSyncedAt = now, lastSyncError = ""))
         _status.value = SyncStatus(isOnline = true, isSyncing = false, lastSyncedAt = now, lastError = null)
-        "Synced (↑${pushedStudents}s/${pushedAttendance}a, ↓${remoteStudents.size}s/${pulledAttendance}a)"
+        buildString {
+          append("Synced (↑${pushedStudents}s/${pushedAttendance}a")
+          if (pushedDeletions > 0) append("/-${pushedDeletions}d")
+          append(", ↓${remoteStudents.size}s/${pulledAttendance}a")
+          if (restoredConflicts > 0) append(", ${restoredConflicts} kept newer")
+          append(")")
+        }
       }.onFailure { err ->
         val settings = database.settingsDao().getOnce() ?: SettingsEntity()
         database.settingsDao().save(settings.copy(lastSyncError = err.message ?: "Sync failed"))

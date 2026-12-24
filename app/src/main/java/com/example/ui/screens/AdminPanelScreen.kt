@@ -19,7 +19,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MeetingRoom
 import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material3.AlertDialog
@@ -52,8 +54,11 @@ import com.example.cloud.UserRole
 import com.example.data.CachedAssignmentEntity
 import com.example.data.CachedProfileEntity
 import com.example.data.CachedRoomEntity
+import com.example.domain.DateUtils
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.EmptyStatePanel
+import com.example.ui.theme.AttendanceColors
+import com.example.ui.theme.LocalIsDarkTheme
 
 @Composable
 fun AdminPanelScreen(
@@ -68,24 +73,32 @@ fun AdminPanelScreen(
   var showRoomDialog by remember { mutableStateOf(false) }
   var showAssignDialog by remember { mutableStateOf(false) }
 
-  val isAdmin = state.session?.role == UserRole.ADMIN
+  val isAdmin = state.session?.role == UserRole.ADMIN && state.session.isActive
+  val dark = LocalIsDarkTheme.current
   if (!isAdmin) {
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
       EmptyStatePanel(
         title = "Admin access required",
-        hint = "Sign in with an Admin account to manage dormitory rooms, teacher roles, and student assignments.",
+        hint = "Sign in with an active Admin account to approve teachers, manage dormitory rooms, assign students, and inspect audit history.",
       )
     }
     return
   }
 
   Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val pendingCount = state.profiles.count { !it.isActive }
     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-      listOf("Teachers", "Assignments", "Rooms").forEachIndexed { idx, label ->
+      val tabs = listOf(
+        if (pendingCount > 0) "Staff ($pendingCount)" else "Staff",
+        "Assign",
+        "Rooms",
+        "Audit",
+      )
+      tabs.forEachIndexed { idx, label ->
         SegmentedButton(
           selected = tabIndex == idx,
           onClick = { tabIndex = idx },
-          shape = SegmentedButtonDefaults.itemShape(idx, 3),
+          shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
         ) { Text(label, maxLines = 1) }
       }
     }
@@ -98,13 +111,17 @@ fun AdminPanelScreen(
         if (state.profiles.isEmpty()) {
           item { EmptyStatePanel(title = "No profiles synced yet", hint = "Teachers appear here automatically after registering and syncing.") }
         } else {
-          items(state.profiles, key = { it.id }) { profile ->
+          items(state.profiles.sortedBy { it.isActive }, key = { it.id }) { profile ->
             val isSelf = profile.id == state.session?.userId
             val role = UserRole.fromDb(profile.role)
+            val latePalette = AttendanceColors.late(dark)
             Surface(
               shape = RoundedCornerShape(12.dp),
               color = MaterialTheme.colorScheme.surface,
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+              border = BorderStroke(
+                width = if (!profile.isActive) 1.5.dp else 1.dp,
+                color = if (!profile.isActive) latePalette.fg.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline,
+              ),
               modifier = Modifier.fillMaxWidth(),
             ) {
               Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -114,31 +131,54 @@ fun AdminPanelScreen(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Default.SupervisorAccount, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.SupervisorAccount, contentDescription = null, tint = if (profile.isActive) MaterialTheme.colorScheme.primary else latePalette.fg)
                     Column {
                       Text(profile.fullName.ifBlank { profile.email }, style = MaterialTheme.typography.titleSmall)
                       Text(profile.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                   }
-                  Text(
-                    role.name,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold,
-                  )
+                  Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                      role.name,
+                      style = MaterialTheme.typography.labelLarge,
+                      color = MaterialTheme.colorScheme.primary,
+                      fontWeight = FontWeight.Bold,
+                    )
+                    if (!profile.isActive) {
+                      Surface(shape = RoundedCornerShape(999.dp), color = latePalette.bg) {
+                        Text(
+                          "Pending Approval",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = latePalette.fg,
+                          fontWeight = FontWeight.SemiBold,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                      }
+                    }
+                  }
                 }
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Active", style = MaterialTheme.typography.bodySmall)
-                    Switch(
-                      checked = profile.isActive,
-                      enabled = !isSelf,
-                      onCheckedChange = { active -> onUpdateTeacherRole(profile, role, active) },
-                    )
+                  if (!profile.isActive && !isSelf) {
+                    Button(
+                      onClick = { onUpdateTeacherRole(profile, role, true) },
+                    ) {
+                      Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                      Spacer(Modifier.width(6.dp))
+                      Text("Approve")
+                    }
+                  } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Text("Active", style = MaterialTheme.typography.bodySmall)
+                      Switch(
+                        checked = profile.isActive,
+                        enabled = !isSelf,
+                        onCheckedChange = { active -> onUpdateTeacherRole(profile, role, active) },
+                      )
+                    }
                   }
                   OutlinedButton(
                     onClick = {
@@ -236,6 +276,64 @@ fun AdminPanelScreen(
                   IconButton(onClick = { onDeleteRoom(room) }) {
                     Icon(Icons.Default.Delete, contentDescription = "Delete room", tint = MaterialTheme.colorScheme.error)
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      3 -> LazyColumn(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        if (state.serverAuditLogs.isEmpty()) {
+          item {
+            EmptyStatePanel(
+              title = "No server audit logs synced yet",
+              hint = "Every attendance creation, correction, deletion, conflict, approval, and student change is logged automatically on the server.",
+            )
+          }
+        } else {
+          items(state.serverAuditLogs, key = { it.id }) { log ->
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surface,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Default.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                    Text(log.action, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                  }
+                  Text(
+                    DateUtils.formatDisplayDateTime(log.eventTime),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                if (log.studentName.isNotBlank()) {
+                  val slot = if (log.shift > 0 && log.period > 0) " • S${log.shift} • Соати ${log.period}" else ""
+                  Text("${log.studentName} (${log.date}$slot)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                }
+                if (log.previousStatus.isNotBlank() || log.newStatus.isNotBlank()) {
+                  Text(
+                    "Status: ${log.previousStatus.ifBlank { "UNMARKED" }} → ${log.newStatus.ifBlank { "DELETED" }}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  )
+                }
+                if (log.actorName.isNotBlank()) {
+                  Text("By: ${log.actorName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (log.detail.isNotBlank()) {
+                  Text(log.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
               }
             }

@@ -64,6 +64,7 @@ enum class AppDestination {
   REPORTS,
   BACKUP_CENTER,
   SETTINGS,
+  RESET_PASSWORD,
 }
 
 data class AdminOverviewRow(

@@ -67,16 +67,32 @@ fun AdminOverviewScreen(
   onSyncNow: () -> Unit,
 ) {
   val strings = state.strings
+  if (state.session != null && (!state.session.isActive || state.session.role != com.example.cloud.UserRole.ADMIN)) {
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+      EmptyStatePanel(
+        title = if (!state.session.isActive) "Pending Admin approval" else "Admin access required",
+        hint = if (!state.session.isActive) {
+          "Your account must be approved by an Admin before you can view cloud attendance data."
+        } else {
+          "The full dormitory overview is restricted to active Admin accounts. Use Daily Sheet for your assigned students."
+        },
+      )
+    }
+    return
+  }
+
   var searchQuery by remember { mutableStateOf("") }
   var filterStatus by remember { mutableStateOf<AttendanceStatus?>(null) }
   var filterClass by remember { mutableStateOf<String?>(null) }
   var filterRoom by remember { mutableStateOf<String?>(null) }
   var filterTeacher by remember { mutableStateOf<String?>(null) }
+  var filterShift by remember { mutableStateOf<Int?>(null) }
+  var filterPeriod by remember { mutableStateOf<Int?>(null) }
   var showCalendar by remember { mutableStateOf(false) }
 
   // Automatically poll Supabase every 25s while Admin is viewing this screen online
-  LaunchedEffect(state.session?.userId, state.health.isOnline) {
-    if (state.session != null && state.health.isOnline) {
+  LaunchedEffect(state.session?.userId, state.session?.isActive, state.health.isOnline) {
+    if (state.session != null && state.session.isActive && state.health.isOnline) {
       while (true) {
         delay(25_000L)
         onSyncNow()
@@ -84,11 +100,13 @@ fun AdminOverviewScreen(
     }
   }
 
-  val allRows = remember(state.selectedDate, state.allStudentsUnscoped, state.attendance) {
+  val allRows = remember(state.selectedDate, state.allStudentsUnscoped, state.attendance, filterShift, filterPeriod) {
     AttendanceCalculator.buildAdminOverviewRows(
       date = state.selectedDate,
       activeStudents = state.allStudentsUnscoped.filter { !it.isArchived },
       allRecords = state.attendance,
+      shiftFilter = filterShift,
+      periodFilter = filterPeriod,
     )
   }
 
@@ -255,6 +273,39 @@ fun AdminOverviewScreen(
       }
     }
 
+    // Shift & Period Filter Chips
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        FilterChip(
+          selected = filterShift == null,
+          onClick = { filterShift = null },
+          label = { Text("All Shifts") },
+        )
+        listOf(1, 2).forEach { sh ->
+          FilterChip(
+            selected = filterShift == sh,
+            onClick = { filterShift = if (filterShift == sh) null else sh },
+            label = { Text("Shift $sh") },
+          )
+        }
+        FilterChip(
+          selected = filterPeriod == null,
+          onClick = { filterPeriod = null },
+          label = { Text("All Periods") },
+        )
+        listOf(1, 2, 3).forEach { pr ->
+          FilterChip(
+            selected = filterPeriod == pr,
+            onClick = { filterPeriod = if (filterPeriod == pr) null else pr },
+            label = { Text("Соати $pr") },
+          )
+        }
+      }
+    }
+
     if (filteredRows.isEmpty()) {
       item {
         EmptyStatePanel(
@@ -263,7 +314,7 @@ fun AdminOverviewScreen(
         )
       }
     } else {
-      items(filteredRows, key = { "${it.student.id}_${it.shift}_${it.period}_${it.status.code}" }) { row ->
+      items(filteredRows, key = { "${it.student.id}_${it.shift}_${it.period}" }) { row ->
         Surface(
           shape = RoundedCornerShape(12.dp),
           color = MaterialTheme.colorScheme.surface,

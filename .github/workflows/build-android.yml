@@ -1,0 +1,122 @@
+name: Build & Test Signed Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-signed-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Write runtime build config (.env) from Secrets
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_AUTH_REDIRECT_URL: ${{ secrets.SUPABASE_AUTH_REDIRECT_URL }}
+          SUPABASE_WEB_APP_URL: ${{ secrets.SUPABASE_WEB_APP_URL }}
+        run: |
+          set -euo pipefail
+          test -n "${SUPABASE_URL}" || { echo "::error::Missing secret SUPABASE_URL"; exit 1; }
+          test -n "${SUPABASE_PUBLISHABLE_KEY}" || { echo "::error::Missing secret SUPABASE_PUBLISHABLE_KEY"; exit 1; }
+          case "${SUPABASE_PUBLISHABLE_KEY}" in
+            *service_role*) echo "::error::Never put a service_role key in SUPABASE_PUBLISHABLE_KEY"; exit 1 ;;
+          esac
+          REDIRECT_URL="${SUPABASE_AUTH_REDIRECT_URL:-studyprep://auth/reset-password}"
+          WEB_URL="${SUPABASE_WEB_APP_URL:-https://ais-pre-lzwwnwf5f4ah2razed5xfr-907793319153.asia-northeast1.run.app}"
+          printf 'SUPABASE_URL=%s\nSUPABASE_PUBLISHABLE_KEY=%s\nSUPABASE_AUTH_REDIRECT_URL=%s\nSUPABASE_WEB_APP_URL=%s\n' \
+            "${SUPABASE_URL}" "${SUPABASE_PUBLISHABLE_KEY}" "${REDIRECT_URL}" "${WEB_URL}" > .env
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Decode existing upload keystore from Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_KEYSTORE_BASE64}" || { echo "::error::Missing secret ANDROID_KEYSTORE_BASE64"; exit 1; }
+          test -n "${STORE_PASSWORD}" || { echo "::error::Missing secret ANDROID_STORE_PASSWORD"; exit 1; }
+          test -n "${KEY_PASSWORD}" || { echo "::error::Missing secret ANDROID_KEY_PASSWORD"; exit 1; }
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${RUNNER_TEMP}/upload-keystore.jks"
+          chmod 600 "${RUNNER_TEMP}/upload-keystore.jks"
+          keytool -list -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "${STORE_PASSWORD}" -alias upload >/dev/null \
+            || { echo "::error::Keystore must contain alias 'upload' matching app/build.gradle.kts signingConfigs.release"; exit 1; }
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify APK signature, package metadata, and SHA-256 checksum
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -n "${APK_PATH}" && test -f "${APK_PATH}" || { echo "::error::Signed release APK not found"; exit 1; }
+
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "${APK_PATH}"
+
+          BADGING="$("${BUILD_TOOLS_DIR}/aapt2" dump badging "${APK_PATH}")"
+          PKG_NAME="$(printf '%s\n' "${BADGING}" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_CODE="$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_NAME="$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          test "${PKG_NAME}" = "com.aistudio.studyprep.dormkt" || { echo "::error::Unexpected package name: ${PKG_NAME}"; exit 1; }
+
+          OUT_DIR="${RUNNER_TEMP}/apk-artifact"
+          mkdir -p "${OUT_DIR}"
+          SAFE_APK="study-prep-v${VERSION_CODE}.apk"
+          cp "${APK_PATH}" "${OUT_DIR}/${SAFE_APK}"
+          SHA256="$(sha256sum "${OUT_DIR}/${SAFE_APK}" | awk '{print $1}')"
+          FILE_SIZE="$(stat -c%s "${OUT_DIR}/${SAFE_APK}")"
+
+          printf '%s  %s\n' "${SHA256}" "${SAFE_APK}" > "${OUT_DIR}/checksum.txt"
+          jq -n \
+            --arg pkg "${PKG_NAME}" \
+            --argjson code "${VERSION_CODE}" \
+            --arg name "${VERSION_NAME}" \
+            --arg sha "${SHA256}" \
+            --argjson size "${FILE_SIZE}" \
+            '{package_name:$pkg, version_code:$code, version_name:$name, sha256:$sha, file_size_bytes:$size}' \
+            > "${OUT_DIR}/release-metadata.json"
+          echo "Verified ${SAFE_APK} (v${VERSION_NAME}, code ${VERSION_CODE}, sha256=${SHA256})"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyPrepAttendance-Signed-APK
+          path: |
+            ${{ runner.temp }}/apk-artifact/*.apk
+            ${{ runner.temp }}/apk-artifact/checksum.txt
+            ${{ runner.temp }}/apk-artifact/release-metadata.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Clean up temporary signing keystore and .env
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/upload-keystore.jks" .env

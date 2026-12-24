@@ -164,3 +164,39 @@ data class CachedAssignmentEntity(
   val gradeClass: String = "",
   val room: String = "",
 )
+
+@Entity(
+  tableName = "pending_deletions",
+  indices = [
+    Index(value = ["studentId", "date", "shift", "period"], unique = true),
+  ],
+)
+data class PendingDeletionEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val studentId: Long,
+  val studentRemoteId: String,
+  val date: String,
+  val shift: Int,
+  val period: Int,
+  val clientUpdatedAt: Long = System.currentTimeMillis(),
+  val reason: String = "",
+)
+
+@Entity(
+  tableName = "cached_server_audit",
+  indices = [Index(value = ["eventTime"])],
+)
+data class CachedServerAuditEntity(
+  @PrimaryKey val id: String,
+  val eventTime: Long = 0L,
+  val date: String = "",
+  val shift: Int = 0,
+  val period: Int = 0,
+  val studentName: String = "",
+  val actorName: String = "",
+  val action: String = "",
+  val previousStatus: String = "",
+  val newStatus: String = "",
+  val detail: String = "",
+)
+

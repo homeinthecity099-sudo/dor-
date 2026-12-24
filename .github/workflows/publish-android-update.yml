@@ -1,0 +1,194 @@
+name: Publish Signed Android Update to Supabase
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Release notes shown to users in the Update dialog"
+        required: true
+        type: string
+      confirm_version_code:
+        description: "Optional safety check: enter expected versionCode (e.g., 3)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-android-update
+  cancel-in-progress: false
+
+jobs:
+  publish-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Write runtime build config (.env) from Secrets
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_AUTH_REDIRECT_URL: ${{ secrets.SUPABASE_AUTH_REDIRECT_URL }}
+          SUPABASE_WEB_APP_URL: ${{ secrets.SUPABASE_WEB_APP_URL }}
+        run: |
+          set -euo pipefail
+          test -n "${SUPABASE_URL}" || { echo "::error::Missing secret SUPABASE_URL"; exit 1; }
+          test -n "${SUPABASE_PUBLISHABLE_KEY}" || { echo "::error::Missing secret SUPABASE_PUBLISHABLE_KEY"; exit 1; }
+          case "${SUPABASE_PUBLISHABLE_KEY}" in
+            *service_role*) echo "::error::Never use a service_role key in SUPABASE_PUBLISHABLE_KEY"; exit 1 ;;
+          esac
+          REDIRECT_URL="${SUPABASE_AUTH_REDIRECT_URL:-studyprep://auth/reset-password}"
+          WEB_URL="${SUPABASE_WEB_APP_URL:-https://ais-pre-lzwwnwf5f4ah2razed5xfr-907793319153.asia-northeast1.run.app}"
+          printf 'SUPABASE_URL=%s\nSUPABASE_PUBLISHABLE_KEY=%s\nSUPABASE_AUTH_REDIRECT_URL=%s\nSUPABASE_WEB_APP_URL=%s\n' \
+            "${SUPABASE_URL}" "${SUPABASE_PUBLISHABLE_KEY}" "${REDIRECT_URL}" "${WEB_URL}" > .env
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Decode existing upload keystore from Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_KEYSTORE_BASE64}" || { echo "::error::Missing secret ANDROID_KEYSTORE_BASE64"; exit 1; }
+          test -n "${STORE_PASSWORD}" || { echo "::error::Missing secret ANDROID_STORE_PASSWORD"; exit 1; }
+          test -n "${KEY_PASSWORD}" || { echo "::error::Missing secret ANDROID_KEY_PASSWORD"; exit 1; }
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${RUNNER_TEMP}/upload-keystore.jks"
+          chmod 600 "${RUNNER_TEMP}/upload-keystore.jks"
+          keytool -list -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "${STORE_PASSWORD}" -alias upload >/dev/null \
+            || { echo "::error::Keystore must contain alias 'upload' matching app/build.gradle.kts signingConfigs.release"; exit 1; }
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify APK integrity and extract metadata
+        id: meta
+        env:
+          CONFIRM_VERSION_CODE: ${{ inputs.confirm_version_code }}
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -n "${APK_PATH}" && test -f "${APK_PATH}" || { echo "::error::Signed release APK not found"; exit 1; }
+
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "${APK_PATH}"
+
+          BADGING="$("${BUILD_TOOLS_DIR}/aapt2" dump badging "${APK_PATH}")"
+          PKG_NAME="$(printf '%s\n' "${BADGING}" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_CODE="$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_NAME="$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+
+          test "${PKG_NAME}" = "com.aistudio.studyprep.dormkt" || { echo "::error::Package name mismatch: ${PKG_NAME}"; exit 1; }
+          printf '%s' "${VERSION_CODE}" | grep -Eq '^[0-9]+$' || { echo "::error::Invalid versionCode: ${VERSION_CODE}"; exit 1; }
+          if [ -n "${CONFIRM_VERSION_CODE}" ] && [ "${CONFIRM_VERSION_CODE}" != "${VERSION_CODE}" ]; then
+            echo "::error::confirm_version_code (${CONFIRM_VERSION_CODE}) does not match APK versionCode (${VERSION_CODE})"
+            exit 1
+          fi
+
+          SHA256="$(sha256sum "${APK_PATH}" | awk '{print tolower($1)}')"
+          printf '%s' "${SHA256}" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::Invalid SHA-256 computed"; exit 1; }
+          FILE_SIZE="$(stat -c%s "${APK_PATH}")"
+
+          DEST_FILE="${RUNNER_TEMP}/study-prep-v${VERSION_CODE}.apk"
+          cp "${APK_PATH}" "${DEST_FILE}"
+
+          {
+            echo "apk_file=${DEST_FILE}"
+            echo "storage_path=releases/study-prep-v${VERSION_CODE}.apk"
+            echo "version_code=${VERSION_CODE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "sha256=${SHA256}"
+            echo "file_size=${FILE_SIZE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload verified APK and publish release metadata to Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          PUBLISHER_EMAIL: ${{ secrets.SUPABASE_PUBLISHER_EMAIL }}
+          PUBLISHER_PASSWORD: ${{ secrets.SUPABASE_PUBLISHER_PASSWORD }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          APK_FILE: ${{ steps.meta.outputs.apk_file }}
+          STORAGE_PATH: ${{ steps.meta.outputs.storage_path }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+          FILE_SIZE: ${{ steps.meta.outputs.file_size }}
+        run: |
+          set -euo pipefail
+          test -n "${PUBLISHER_EMAIL}" || { echo "::error::Missing secret SUPABASE_PUBLISHER_EMAIL"; exit 1; }
+          test -n "${PUBLISHER_PASSWORD}" || { echo "::error::Missing secret SUPABASE_PUBLISHER_PASSWORD"; exit 1; }
+
+          BASE_URL="${SUPABASE_URL%/}"
+          TOKEN_FILE="${RUNNER_TEMP}/publisher_auth.json"
+          trap 'rm -f "${TOKEN_FILE}"' EXIT
+
+          # Authenticate with dedicated restricted publisher account (NO service_role key!)
+          AUTH_PAYLOAD="$(jq -n --arg email "${PUBLISHER_EMAIL}" --arg password "${PUBLISHER_PASSWORD}" '{email:$email, password:$password}')"
+          curl -sS --fail-with-body \
+            -X POST "${BASE_URL}/auth/v1/token?grant_type=password" \
+            -H "apikey: ${SUPABASE_PUBLISHABLE_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "${AUTH_PAYLOAD}" \
+            -o "${TOKEN_FILE}"
+
+          ACCESS_TOKEN="$(jq -r '.access_token // empty' "${TOKEN_FILE}")"
+          test -n "${ACCESS_TOKEN}" || { echo "::error::Failed to obtain publisher access token"; exit 1; }
+          echo "::add-mask::${ACCESS_TOKEN}"
+
+          # 1. Upload APK to private storage bucket `app-updates` (fails if object already exists unless overwritten safely)
+          curl -sS --fail-with-body \
+            -X POST "${BASE_URL}/storage/v1/object/app-updates/${STORAGE_PATH}" \
+            -H "apikey: ${SUPABASE_PUBLISHABLE_KEY}" \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            -H "x-upsert: false" \
+            --data-binary "@${APK_FILE}" >/dev/null
+
+          # 2. Publish immutable release metadata via restricted RPC (verifies storage object & role on server)
+          RPC_PAYLOAD="$(jq -n \
+            --argjson p_version_code "${VERSION_CODE}" \
+            --arg p_version_name "${VERSION_NAME}" \
+            --arg p_apk_path "${STORAGE_PATH}" \
+            --arg p_sha256 "${SHA256}" \
+            --arg p_release_notes "${RELEASE_NOTES}" \
+            --argjson p_file_size_bytes "${FILE_SIZE}" \
+            '{p_version_code:$p_version_code, p_version_name:$p_version_name, p_apk_path:$p_apk_path, p_sha256:$p_sha256, p_release_notes:$p_release_notes, p_file_size_bytes:$p_file_size_bytes}')"
+
+          curl -sS --fail-with-body \
+            -X POST "${BASE_URL}/rest/v1/rpc/publish_app_release" \
+            -H "apikey: ${SUPABASE_PUBLISHABLE_KEY}" \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "${RPC_PAYLOAD}" >/dev/null
+
+          echo "Successfully published Study Prep Attendance v${VERSION_NAME} (code ${VERSION_CODE})"
+          echo "Storage path: app-updates/${STORAGE_PATH}"
+          echo "SHA-256: ${SHA256}"
+
+      - name: Clean up temporary keystore, APK, and .env
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/upload-keystore.jks" "${RUNNER_TEMP}/publisher_auth.json" "${RUNNER_TEMP}"/study-prep-v*.apk .env

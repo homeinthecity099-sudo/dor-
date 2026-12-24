@@ -4,6 +4,7 @@ import com.example.data.AttendanceEntity
 import com.example.data.CachedAssignmentEntity
 import com.example.data.CachedProfileEntity
 import com.example.data.CachedRoomEntity
+import com.example.data.CachedServerAuditEntity
 import com.example.data.StudentEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -35,6 +36,31 @@ data class RemoteAttendanceRow(
   val clientUpdatedAtMillis: Long,
 )
 
+data class DeleteAttendanceResult(
+  val deleted: Boolean,
+  val conflict: Boolean,
+  val winner: RemoteAttendanceRow? = null,
+)
+
+data class RemoteAdminOverviewRow(
+  val studentRemoteId: String,
+  val studentCode: String,
+  val studentName: String,
+  val gradeClass: String,
+  val groupName: String,
+  val room: String,
+  val date: String,
+  val shift: Int,
+  val period: Int,
+  val status: String,
+  val lateMinutes: Int,
+  val reason: String,
+  val notes: String,
+  val recordedById: String,
+  val teacherName: String,
+  val updatedAtMillis: Long,
+)
+
 /**
  * Lightweight HTTPS REST client for Supabase Auth (GoTrue) & PostgreSQL (PostgREST).
  * Uses ONLY the publishable key + signed-in user JWT. Never embeds DB password or service_role key.
@@ -45,26 +71,32 @@ class SupabaseClient(
     .readTimeout(25, TimeUnit.SECONDS)
     .writeTimeout(25, TimeUnit.SECONDS)
     .build(),
+  private val baseUrlProvider: () -> String = { SupabaseConfig.url },
+  private val apiKeyProvider: () -> String = {
+    check(SupabaseConfig.isConfigured) {
+      "Supabase publishable key is not configured yet. Add SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
+    }
+    SupabaseConfig.publishableKey
+  },
 ) {
   private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
   private fun baseUrl(): String {
-    val u = SupabaseConfig.url
+    val u = baseUrlProvider().trim().trimEnd('/')
     check(u.startsWith("https://")) { "Supabase URL must use HTTPS." }
     return u
   }
 
-  private fun key(): String {
-    check(SupabaseConfig.isConfigured) {
-      "Supabase publishable key is not configured yet. Add SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
-    }
-    return SupabaseConfig.publishableKey
-  }
+  private fun key(): String = apiKeyProvider()
 
   suspend fun signIn(email: String, password: String): Result<UserSession> = withContext(Dispatchers.IO) {
     runCatching {
+      val cleanEmail = AuthRedirectParser.normalizeEmail(email)
+      require(AuthRedirectParser.isValidEmail(cleanEmail)) { "Enter a valid email address." }
+      require(password.isNotEmpty()) { "Enter your password." }
+
       val payload = JSONObject()
-        .put("email", email.trim())
+        .put("email", cleanEmail)
         .put("password", password)
       val req = Request.Builder()
         .url("${baseUrl()}/auth/v1/token?grant_type=password")
@@ -73,42 +105,197 @@ class SupabaseClient(
         .post(payload.toString().toRequestBody(jsonMedia))
         .build()
       val json = executeJsonObject(req)
-      val partial = parseAuthSession(json, fallbackEmail = email.trim())
+      val partial = parseAuthSession(json, fallbackEmail = cleanEmail)
       val profile = fetchOwnProfileInternal(partial.accessToken, partial.userId)
       partial.copy(
         fullName = profile?.fullName?.ifBlank { partial.fullName } ?: partial.fullName,
         role = profile?.role ?: UserRole.TEACHER,
-        isActive = profile?.isActive ?: true,
+        isActive = profile?.isActive ?: false,
       )
     }
   }
 
   /**
-   * Registers a new account. Never sends a role field — Supabase trigger ALWAYS
-   * assigns 'teacher' so self-registration can never grant Admin privileges.
+   * Registers a new teacher account through Supabase Auth so passwords are securely
+   * hashed in auth.users. Never sends a role field — database trigger always assigns
+   * 'teacher' with is_active = false (Admin approval required).
    */
-  suspend fun signUpTeacher(email: String, password: String, fullName: String): Result<UserSession?> =
-    withContext(Dispatchers.IO) {
-      runCatching {
-        val payload = JSONObject()
-          .put("email", email.trim())
-          .put("password", password)
-          .put("data", JSONObject().put("full_name", fullName.trim()))
-        val req = Request.Builder()
-          .url("${baseUrl()}/auth/v1/signup")
-          .header("apikey", key())
-          .header("Content-Type", "application/json")
-          .post(payload.toString().toRequestBody(jsonMedia))
-          .build()
-        val json = executeJsonObject(req)
-        // If email confirmation is required, Supabase returns user without access_token
-        if (!json.has("access_token") || json.isNull("access_token")) {
-          null
-        } else {
-          parseAuthSession(json, fallbackEmail = email.trim(), fallbackName = fullName.trim())
-        }
+  suspend fun signUpTeacher(
+    email: String,
+    password: String,
+    fullName: String,
+    redirectTo: String = SupabaseConfig.recoveryRedirectUrl,
+  ): Result<SignUpResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      val cleanEmail = AuthRedirectParser.normalizeEmail(email)
+      val cleanName = fullName.trim()
+      require(cleanName.isNotEmpty()) { "Enter your full name." }
+      require(AuthRedirectParser.isValidEmail(cleanEmail)) { "Enter a valid email address." }
+      require(password.length >= 6) { "Password must be at least 6 characters." }
+      val safeRedirect = if (AuthRedirectParser.isSafeRedirectTarget(redirectTo)) {
+        redirectTo
+      } else {
+        SupabaseConfig.DEFAULT_ANDROID_RECOVERY_REDIRECT
+      }
+
+      val payload = JSONObject()
+        .put("email", cleanEmail)
+        .put("password", password)
+        .put("data", JSONObject().put("full_name", cleanName))
+      val req = Request.Builder()
+        .url("${baseUrl()}/auth/v1/signup?redirect_to=${enc(safeRedirect)}")
+        .header("apikey", key())
+        .header("Content-Type", "application/json")
+        .post(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      val json = executeJsonObject(req)
+
+      // When email confirmation is enabled and the email already exists, Supabase
+      // returns HTTP 200 with an empty `identities` array and no access_token.
+      val hasAccessToken = json.has("access_token") && !json.isNull("access_token")
+      val userObj = json.optJSONObject("user") ?: json
+      val identities = userObj.optJSONArray("identities")
+      if (!hasAccessToken && identities != null && identities.length() == 0) {
+        SignUpResult.AlreadyRegistered(cleanEmail)
+      } else if (!hasAccessToken) {
+        SignUpResult.EmailConfirmationRequired(cleanEmail)
+      } else {
+        val partial = parseAuthSession(json, fallbackEmail = cleanEmail, fallbackName = cleanName)
+        val profile = runCatching { fetchOwnProfileInternal(partial.accessToken, partial.userId) }.getOrNull()
+        SignUpResult.SignedIn(
+          partial.copy(
+            fullName = profile?.fullName?.ifBlank { partial.fullName } ?: partial.fullName,
+            role = profile?.role ?: UserRole.TEACHER,
+            isActive = profile?.isActive ?: false,
+          )
+        )
       }
     }
+  }
+
+  /**
+   * Sends a Supabase password recovery email with an explicit, validated non-localhost
+   * redirect_to URL and optional S256 PKCE code challenge.
+   */
+  suspend fun sendPasswordResetEmail(
+    email: String,
+    redirectTo: String = SupabaseConfig.recoveryRedirectUrl,
+    codeChallenge: String? = null,
+  ): Result<Unit> = withContext(Dispatchers.IO) {
+    runCatching {
+      val cleanEmail = AuthRedirectParser.normalizeEmail(email)
+      require(AuthRedirectParser.isValidEmail(cleanEmail)) { "Enter a valid email address." }
+      val safeRedirect = if (AuthRedirectParser.isSafeRedirectTarget(redirectTo)) {
+        redirectTo
+      } else {
+        SupabaseConfig.DEFAULT_ANDROID_RECOVERY_REDIRECT
+      }
+      val payload = JSONObject().put("email", cleanEmail)
+      if (!codeChallenge.isNullOrBlank()) {
+        payload.put("code_challenge", codeChallenge)
+        payload.put("code_challenge_method", "s256")
+      }
+      val req = Request.Builder()
+        .url("${baseUrl()}/auth/v1/recover?redirect_to=${enc(safeRedirect)}")
+        .header("apikey", key())
+        .header("Content-Type", "application/json")
+        .post(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      executeOk(req)
+    }
+  }
+
+  /**
+   * Verifies a recovery token_hash link OR email + 6-8 digit OTP recovery code.
+   * Returns a short-lived UserSession whose accessToken can call PUT /auth/v1/user.
+   */
+  suspend fun verifyRecoveryOtp(
+    email: String = "",
+    token: String = "",
+    tokenHash: String = "",
+  ): Result<UserSession> = withContext(Dispatchers.IO) {
+    runCatching {
+      val payload = JSONObject().put("type", "recovery")
+      if (tokenHash.isNotBlank()) {
+        payload.put("token_hash", tokenHash.trim())
+      } else {
+        val cleanEmail = AuthRedirectParser.normalizeEmail(email)
+        require(AuthRedirectParser.isValidEmail(cleanEmail)) { "Enter a valid email address." }
+        require(token.trim().isNotEmpty()) { "Enter the recovery code from your email." }
+        payload.put("email", cleanEmail)
+        payload.put("token", token.trim())
+      }
+      val req = Request.Builder()
+        .url("${baseUrl()}/auth/v1/verify")
+        .header("apikey", key())
+        .header("Content-Type", "application/json")
+        .post(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      val json = executeJsonObject(req)
+      val partial = parseAuthSession(json, fallbackEmail = AuthRedirectParser.normalizeEmail(email))
+      val profile = runCatching { fetchOwnProfileInternal(partial.accessToken, partial.userId) }.getOrNull()
+      partial.copy(
+        fullName = profile?.fullName?.ifBlank { partial.fullName } ?: partial.fullName,
+        role = profile?.role ?: UserRole.TEACHER,
+        isActive = profile?.isActive ?: false,
+      )
+    }
+  }
+
+  /**
+   * Exchanges a PKCE authorization code returned in a recovery redirect URL.
+   */
+  suspend fun exchangePkceCode(
+    authCode: String,
+    codeVerifier: String,
+  ): Result<UserSession> = withContext(Dispatchers.IO) {
+    runCatching {
+      require(authCode.isNotBlank()) { "Missing recovery code." }
+      require(codeVerifier.isNotBlank()) {
+        "Recovery session was started on another device or expired. Request a new reset email from this app, or paste the 6-digit code."
+      }
+      val payload = JSONObject()
+        .put("auth_code", authCode.trim())
+        .put("code_verifier", codeVerifier.trim())
+      val req = Request.Builder()
+        .url("${baseUrl()}/auth/v1/token?grant_type=pkce")
+        .header("apikey", key())
+        .header("Content-Type", "application/json")
+        .post(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      val json = executeJsonObject(req)
+      val partial = parseAuthSession(json, fallbackEmail = "")
+      val profile = runCatching { fetchOwnProfileInternal(partial.accessToken, partial.userId) }.getOrNull()
+      partial.copy(
+        fullName = profile?.fullName?.ifBlank { partial.fullName } ?: partial.fullName,
+        role = profile?.role ?: UserRole.TEACHER,
+        isActive = profile?.isActive ?: false,
+      )
+    }
+  }
+
+  /**
+   * Updates the authenticated user's password via Supabase Auth (PUT /auth/v1/user).
+   * Works for both password-recovery sessions and signed-in users changing their password.
+   */
+  suspend fun updatePassword(
+    accessToken: String,
+    newPassword: String,
+  ): Result<Unit> = withContext(Dispatchers.IO) {
+    runCatching {
+      require(accessToken.isNotBlank()) { "Open a valid password reset link first." }
+      require(newPassword.length >= 6) { "Password must be at least 6 characters." }
+      val payload = JSONObject().put("password", newPassword)
+      val req = Request.Builder()
+        .url("${baseUrl()}/auth/v1/user")
+        .header("apikey", key())
+        .header("Authorization", "Bearer $accessToken")
+        .header("Content-Type", "application/json")
+        .put(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      executeOk(req)
+    }
+  }
 
   suspend fun refreshSession(refreshToken: String, current: UserSession): Result<UserSession> =
     withContext(Dispatchers.IO) {
@@ -167,7 +354,7 @@ class SupabaseClient(
       email = obj.optString("email"),
       fullName = obj.optString("full_name"),
       role = UserRole.fromDb(obj.optString("role")),
-      isActive = obj.optBoolean("is_active", true),
+      isActive = obj.optBoolean("is_active", false),
     )
   }
 
@@ -188,7 +375,7 @@ class SupabaseClient(
             email = o.optString("email"),
             fullName = o.optString("full_name"),
             role = o.optString("role", "teacher"),
-            isActive = o.optBoolean("is_active", true),
+            isActive = o.optBoolean("is_active", false),
           )
         }
       }
@@ -455,6 +642,118 @@ class SupabaseClient(
       }
     }
 
+  suspend fun deleteAttendanceViaRpc(
+    accessToken: String,
+    studentRemoteId: String,
+    date: String,
+    shift: Int,
+    period: Int,
+    clientUpdatedAtMillis: Long,
+    reason: String,
+  ): Result<DeleteAttendanceResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      val payload = JSONObject()
+        .put("p_student_id", studentRemoteId)
+        .put("p_date", date)
+        .put("p_shift", shift)
+        .put("p_period", period)
+        .put("p_client_updated_at", formatIsoTimestamp(clientUpdatedAtMillis))
+        .put("p_reason", reason)
+      val req = Request.Builder()
+        .url("${baseUrl()}/rest/v1/rpc/delete_attendance_record")
+        .header("apikey", key())
+        .header("Authorization", "Bearer $accessToken")
+        .header("Content-Type", "application/json")
+        .post(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      val o = executeJsonObject(req)
+      val winnerObj = o.optJSONObject("winner")
+      DeleteAttendanceResult(
+        deleted = o.optBoolean("deleted", false),
+        conflict = o.optBoolean("conflict", false),
+        winner = winnerObj?.let(::parseRemoteAttendance),
+      )
+    }
+  }
+
+  suspend fun fetchAuditLogs(
+    accessToken: String,
+    limit: Int = 200,
+  ): Result<List<CachedServerAuditEntity>> = withContext(Dispatchers.IO) {
+    runCatching {
+      val safeLimit = limit.coerceIn(1, 500)
+      val req = Request.Builder()
+        .url(
+          "${baseUrl()}/rest/v1/audit_logs" +
+            "?select=id,event_time,date,shift,period,student_name,actor_name,action,previous_status,new_status,detail" +
+            "&order=event_time.desc&limit=$safeLimit"
+        )
+        .header("apikey", key())
+        .header("Authorization", "Bearer $accessToken")
+        .get()
+        .build()
+      val arr = executeJsonArray(req)
+      (0 until arr.length()).mapNotNull { i ->
+        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        CachedServerAuditEntity(
+          id = o.optString("id"),
+          eventTime = parseIsoTimestamp(o.optString("event_time")),
+          date = o.optString("date").take(10),
+          shift = o.optInt("shift", 0),
+          period = o.optInt("period", 0),
+          studentName = o.optString("student_name"),
+          actorName = o.optString("actor_name"),
+          action = o.optString("action"),
+          previousStatus = o.optString("previous_status"),
+          newStatus = o.optString("new_status"),
+          detail = o.optString("detail"),
+        )
+      }
+    }
+  }
+
+  suspend fun fetchAdminDailyOverview(
+    accessToken: String,
+    date: String,
+    shift: Int? = null,
+    period: Int? = null,
+  ): Result<List<RemoteAdminOverviewRow>> = withContext(Dispatchers.IO) {
+    runCatching {
+      val payload = JSONObject().put("p_date", date)
+      if (shift != null) payload.put("p_shift", shift)
+      if (period != null) payload.put("p_period", period)
+      val req = Request.Builder()
+        .url("${baseUrl()}/rest/v1/rpc/get_admin_daily_overview")
+        .header("apikey", key())
+        .header("Authorization", "Bearer $accessToken")
+        .header("Content-Type", "application/json")
+        .post(payload.toString().toRequestBody(jsonMedia))
+        .build()
+      val arr = executeJsonArray(req)
+      (0 until arr.length()).mapNotNull { i ->
+        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        RemoteAdminOverviewRow(
+          studentRemoteId = o.optString("student_id"),
+          studentCode = o.optString("student_code"),
+          studentName = o.optString("student_name"),
+          gradeClass = o.optString("grade_class"),
+          groupName = o.optString("group_name"),
+          room = o.optString("room"),
+          date = o.optString("date").take(10),
+          shift = o.optInt("shift", 1),
+          period = o.optInt("period", 1),
+          status = o.optString("status", "UNMARKED"),
+          lateMinutes = o.optInt("late_minutes", 0),
+          reason = o.optString("reason"),
+          notes = o.optString("notes"),
+          recordedById = if (o.isNull("recorded_by")) "" else o.optString("recorded_by"),
+          teacherName = o.optString("teacher_name"),
+          updatedAtMillis = parseIsoTimestamp(o.optString("updated_at")),
+        )
+      }
+    }
+  }
+
   private fun parseRemoteAttendance(o: JSONObject): RemoteAttendanceRow = RemoteAttendanceRow(
     id = o.optString("id"),
     studentRemoteId = o.optString("student_id"),
@@ -486,7 +785,7 @@ class SupabaseClient(
       email = user.optString("email").ifBlank { fallbackEmail },
       fullName = meta.optString("full_name").ifBlank { fallbackName }.ifBlank { fallbackEmail.substringBefore('@') },
       role = UserRole.TEACHER,
-      isActive = true,
+      isActive = false,
       accessToken = json.getString("access_token"),
       refreshToken = json.getString("refresh_token"),
       expiresAtEpochSeconds = expiresAt,
@@ -519,10 +818,26 @@ class SupabaseClient(
   private fun extractErrorMessage(body: String, code: Int): String {
     return try {
       val obj = JSONObject(body)
-      obj.optString("error_description")
+      val errCode = obj.optString("error_code")
+      val raw = obj.optString("error_description")
         .ifBlank { obj.optString("msg") }
         .ifBlank { obj.optString("message") }
         .ifBlank { "HTTP $code" }
+      when {
+        errCode == "same_password" || raw.contains("different from the old password", ignoreCase = true) ->
+          "New password must be different from your current password."
+        errCode == "otp_expired" || raw.contains("expired", ignoreCase = true) ->
+          "This reset link or code has expired. Please request a new one."
+        errCode == "over_email_send_rate_limit" || code == 429 ->
+          "Too many email requests. Please wait a minute before trying again."
+        errCode == "weak_password" ->
+          "Password is too weak. Choose a stronger password with at least 6 characters."
+        errCode == "email_not_confirmed" || raw.contains("Email not confirmed", ignoreCase = true) ->
+          "Please confirm your email address before signing in."
+        errCode == "invalid_credentials" || raw.contains("Invalid login credentials", ignoreCase = true) ->
+          "Incorrect email or password."
+        else -> raw
+      }
     } catch (_: Exception) {
       "HTTP $code"
     }

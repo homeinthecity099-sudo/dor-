@@ -370,8 +370,30 @@ object AttendanceCalculator {
   }
 
   /**
+   * Enforces client-side visibility matching Supabase RLS:
+   * - Offline local users (session == null): full access to local device records.
+   * - Inactive / pending-approval users: zero access to remote student roster.
+   * - Active Admin: full access to all students.
+   * - Active Teacher: strictly assigned students only.
+   */
+  fun filterStudentsForSession(
+    students: List<StudentEntity>,
+    assignments: List<com.example.data.CachedAssignmentEntity>,
+    session: com.example.cloud.UserSession?,
+  ): List<StudentEntity> {
+    if (session == null) return students
+    if (!session.isActive) return emptyList()
+    return if (session.role == com.example.cloud.UserRole.ADMIN) {
+      students
+    } else {
+      filterStudentsForTeacher(students, assignments, session.userId)
+    }
+  }
+
+  /**
    * Builds the complete dormitory overview for Admin showing EVERY active student's
-   * attendance across all periods (including Unmarked students!).
+   * attendance across EVERY selected (shift, period) slot — including unmarked slots
+   * for partially marked students so no missing roll call is ever hidden.
    */
   fun buildAdminOverviewRows(
     date: String,
@@ -386,19 +408,18 @@ object AttendanceCalculator {
 
     val rows = mutableListOf<AdminOverviewRow>()
     for (student in activeStudents) {
-      var anyMarked = false
       for (shift in shifts) {
         for (period in periods) {
           val rec = attMap[AttendanceKey(student.id, date, shift, period)]
-          if (rec != null && AttendanceStatus.fromCode(rec.status) != AttendanceStatus.UNMARKED) {
-            anyMarked = true
+          val status = AttendanceStatus.fromCode(rec?.status)
+          if (rec != null && status != AttendanceStatus.UNMARKED) {
             rows.add(
               AdminOverviewRow(
                 student = student,
                 date = date,
                 shift = shift,
                 period = period,
-                status = AttendanceStatus.fromCode(rec.status),
+                status = status,
                 lateMinutes = rec.lateMinutes,
                 reason = rec.reason,
                 notes = rec.notes,
@@ -407,25 +428,24 @@ object AttendanceCalculator {
                 syncState = rec.syncState,
               )
             )
+          } else {
+            rows.add(
+              AdminOverviewRow(
+                student = student,
+                date = date,
+                shift = shift,
+                period = period,
+                status = AttendanceStatus.UNMARKED,
+                lateMinutes = 0,
+                reason = "",
+                notes = "",
+                teacherId = "",
+                teacherName = "",
+                syncState = "UNMARKED",
+              )
+            )
           }
         }
-      }
-      if (!anyMarked) {
-        rows.add(
-          AdminOverviewRow(
-            student = student,
-            date = date,
-            shift = shiftFilter ?: 1,
-            period = periodFilter ?: 1,
-            status = AttendanceStatus.UNMARKED,
-            lateMinutes = 0,
-            reason = "",
-            notes = "",
-            teacherId = "",
-            teacherName = "",
-            syncState = "PENDING",
-          )
-        )
       }
     }
     return rows.sortedWith(

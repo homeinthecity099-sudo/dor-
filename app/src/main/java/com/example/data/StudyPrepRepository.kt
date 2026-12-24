@@ -35,6 +35,8 @@ class StudyPrepRepository(
   private val settingsDao = database.settingsDao()
   private val backupLogDao = database.backupLogDao()
   private val auditLogDao = database.auditLogDao()
+  private val pendingDeletionDao = database.pendingDeletionDao()
+  private val cachedServerAuditDao = database.cachedServerAuditDao()
 
   val students: Flow<List<StudentEntity>> = studentDao.observeAll()
   val attendance: Flow<List<AttendanceEntity>> = attendanceDao.observeAll()
@@ -45,6 +47,8 @@ class StudyPrepRepository(
   val cachedProfiles: Flow<List<CachedProfileEntity>> = database.cachedProfileDao().observeAll()
   val cachedRooms: Flow<List<CachedRoomEntity>> = database.cachedRoomDao().observeAll()
   val cachedAssignments: Flow<List<CachedAssignmentEntity>> = database.cachedAssignmentDao().observeAll()
+  val pendingDeletionsCount: Flow<Int> = pendingDeletionDao.observeCount()
+  val serverAuditLogs: Flow<List<CachedServerAuditEntity>> = cachedServerAuditDao.observeRecent()
 
   private val backupDir: File = File(context.applicationContext.filesDir, "backups").apply { mkdirs() }
 
@@ -145,7 +149,23 @@ class StudyPrepRepository(
       sessionDateDao.insertIgnore(SessionDateEntity(date = date))
       if (status == AttendanceStatus.UNMARKED) {
         attendanceDao.deleteRecord(student.id, date, shift, period)
+        val remoteStudentId = student.remoteId
+        if (!remoteStudentId.isNullOrBlank() && previous?.remoteId != null) {
+          pendingDeletionDao.upsert(
+            PendingDeletionEntity(
+              studentId = student.id,
+              studentRemoteId = remoteStudentId,
+              date = date,
+              shift = shift,
+              period = period,
+              clientUpdatedAt = System.currentTimeMillis(),
+              reason = reason.trim().ifBlank { "Cleared by user" },
+            )
+          )
+        }
       } else {
+        // Re-marking a slot cancels any queued offline deletion for that same slot
+        pendingDeletionDao.deleteBySlot(student.id, date, shift, period)
         attendanceDao.upsert(
           AttendanceEntity(
             id = previous?.id ?: 0L,
@@ -215,6 +235,7 @@ class StudyPrepRepository(
           if (prevStatus == AttendanceStatus.EXCUSED || prevStatus == AttendanceStatus.SICK || prevStatus == AttendanceStatus.LEAVE) {
             continue
           }
+          pendingDeletionDao.deleteBySlot(student.id, date, shift, period)
           batch.add(
             AttendanceEntity(
               id = prev?.id ?: 0L,
@@ -253,10 +274,39 @@ class StudyPrepRepository(
     val snapshot = undoStack.removeLastOrNull() ?: return Result.failure(IllegalStateException("Nothing to undo."))
     _canUndo.value = undoStack.isNotEmpty()
     return runWriteTransaction {
+      val currentBeforeUndo = attendanceDao.getForDateAndShift(snapshot.date, snapshot.shift)
+      val restoredKeys = snapshot.previousRecords.map { "${it.studentId}_${it.period}" }.toSet()
+      val undoTime = System.currentTimeMillis()
+      for (cur in currentBeforeUndo) {
+        val key = "${cur.studentId}_${cur.period}"
+        if (key !in restoredKeys && cur.remoteId != null) {
+          val student = studentDao.getById(cur.studentId)
+          if (!student?.remoteId.isNullOrBlank()) {
+            pendingDeletionDao.upsert(
+              PendingDeletionEntity(
+                studentId = cur.studentId,
+                studentRemoteId = student!!.remoteId!!,
+                date = cur.date,
+                shift = cur.shift,
+                period = cur.period,
+                clientUpdatedAt = undoTime,
+                reason = "Undo: ${snapshot.description}",
+              )
+            )
+          }
+        }
+      }
       attendanceDao.deleteForDateAndShift(snapshot.date, snapshot.shift)
       if (snapshot.previousRecords.isNotEmpty()) {
-        // Re-insert previous state cleanly
-        attendanceDao.upsertAll(snapshot.previousRecords.map { it.copy(id = 0L) })
+        snapshot.previousRecords.forEach { prev ->
+          pendingDeletionDao.deleteBySlot(prev.studentId, prev.date, prev.shift, prev.period)
+        }
+        // Re-insert previous state cleanly and mark PENDING so corrections sync to server
+        attendanceDao.upsertAll(
+          snapshot.previousRecords.map {
+            it.copy(id = 0L, updatedAt = undoTime, syncState = SyncStates.PENDING)
+          }
+        )
       }
       auditLogDao.insert(
         AuditLogEntity(

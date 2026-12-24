@@ -16,6 +16,8 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -58,8 +60,10 @@ fun SyncStatusPill(
 ) {
   val dark = LocalIsDarkTheme.current
   val hasError = health.syncError != null
+  val isPendingApproval = session != null && !session.isActive
   val bg = when {
     session == null -> MaterialTheme.colorScheme.surfaceVariant
+    isPendingApproval -> AttendanceColors.late(dark).bg
     hasError -> AttendanceColors.absent(dark).bg
     health.isSyncing -> AttendanceColors.excused(dark).bg
     !health.isOnline -> AttendanceColors.late(dark).bg
@@ -68,6 +72,7 @@ fun SyncStatusPill(
   }
   val fg = when {
     session == null -> MaterialTheme.colorScheme.onSurfaceVariant
+    isPendingApproval -> AttendanceColors.late(dark).fg
     hasError -> AttendanceColors.absent(dark).fg
     health.isSyncing -> AttendanceColors.excused(dark).fg
     !health.isOnline -> AttendanceColors.late(dark).fg
@@ -76,11 +81,13 @@ fun SyncStatusPill(
   }
   val icon = when {
     session == null || !health.isOnline -> Icons.Default.CloudOff
+    isPendingApproval -> Icons.Default.CloudOff
     health.isSyncing -> Icons.Default.Sync
     else -> Icons.Default.CloudDone
   }
   val text = when {
     session == null -> "Sign In"
+    isPendingApproval -> "Pending"
     health.isSyncing -> "Syncing..."
     !health.isOnline -> if (health.pendingSyncCount > 0) "${health.pendingSyncCount} offline" else "Offline"
     health.pendingSyncCount > 0 -> "${health.pendingSyncCount} pending"
@@ -112,23 +119,41 @@ fun AccountAuthDialog(
   health: DatabaseHealth,
   authLoading: Boolean,
   authError: String?,
+  authSuccess: String?,
+  initialForgotMode: Boolean = false,
+  initialEmail: String = "",
   onDismiss: () -> Unit,
+  onClearMessages: () -> Unit,
   onSignIn: (email: String, password: String) -> Unit,
-  onSignUpTeacher: (fullName: String, email: String, password: String) -> Unit,
+  onSignUpTeacher: (fullName: String, email: String, password: String, confirmPassword: String) -> Unit,
+  onRequestPasswordReset: (email: String) -> Unit,
+  onOpenResetScreen: (email: String, forCurrentUser: Boolean) -> Unit,
   onSyncNow: () -> Unit,
   onSignOut: () -> Unit,
 ) {
-  var isSignUp by remember { mutableStateOf(false) }
+  // 0 = Sign In, 1 = Register, 2 = Forgot Password
+  var mode by remember(initialForgotMode) { mutableStateOf(if (initialForgotMode) 2 else 0) }
   var fullName by remember { mutableStateOf("") }
-  var email by remember { mutableStateOf("") }
+  var email by remember(initialEmail) { mutableStateOf(initialEmail) }
   var password by remember { mutableStateOf("") }
+  var confirmPassword by remember { mutableStateOf("") }
+  var showPassword by remember { mutableStateOf(false) }
+  var showConfirmPassword by remember { mutableStateOf(false) }
   val dark = LocalIsDarkTheme.current
+
+  val registerMismatch = mode == 1 && confirmPassword.isNotEmpty() && password != confirmPassword
+  val validEmail = com.example.cloud.AuthRedirectParser.isValidEmail(email)
 
   AlertDialog(
     onDismissRequest = onDismiss,
     title = {
       Text(
-        if (session != null) "Supabase Account" else if (isSignUp) "Create Teacher Account" else "Sign In",
+        when {
+          session != null -> "Supabase Account"
+          mode == 1 -> "Create Teacher Account"
+          mode == 2 -> "Forgot Password"
+          else -> "Sign In"
+        },
         style = MaterialTheme.typography.titleMedium,
       )
     },
@@ -150,6 +175,22 @@ fun AccountAuthDialog(
         }
 
         if (session != null) {
+          if (!session.isActive) {
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = AttendanceColors.late(dark).bg,
+              border = BorderStroke(1.dp, AttendanceColors.late(dark).fg.copy(alpha = 0.35f)),
+              modifier = Modifier.fillMaxWidth().testTag("pending_approval_banner"),
+            ) {
+              Text(
+                "Pending Admin Approval: Your Teacher account cannot sync or view cloud student records until an Admin activates your account in the Admin Panel.",
+                style = MaterialTheme.typography.bodySmall,
+                color = AttendanceColors.late(dark).fg,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(10.dp),
+              )
+            }
+          }
           Surface(
             shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -159,9 +200,9 @@ fun AccountAuthDialog(
               Text(session.fullName.ifBlank { session.email }, style = MaterialTheme.typography.titleSmall)
               Text(session.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
               Text(
-                "Role: ${if (session.role == UserRole.ADMIN) "ADMIN (Full Dormitory Access)" else "TEACHER (Assigned Students Only)"}",
+                "Role: ${if (session.role == UserRole.ADMIN) "ADMIN (Full Dormitory Access)" else "TEACHER (Assigned Students Only)"} • ${if (session.isActive) "Active" else "Pending Approval"}",
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
+                color = if (session.isActive) MaterialTheme.colorScheme.primary else AttendanceColors.late(dark).fg,
                 fontWeight = FontWeight.Bold,
               )
               Text(
@@ -198,31 +239,47 @@ fun AccountAuthDialog(
               Text("Sign Out")
             }
           }
+          TextButton(
+            onClick = { onOpenResetScreen(session.email, true) },
+            modifier = Modifier.align(Alignment.End).testTag("change_password_button"),
+          ) {
+            Text("Change Password")
+          }
         } else {
           SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             SegmentedButton(
-              selected = !isSignUp,
-              onClick = { isSignUp = false },
+              selected = mode == 0,
+              onClick = { mode = 0; onClearMessages() },
               shape = SegmentedButtonDefaults.itemShape(0, 2),
+              modifier = Modifier.testTag("auth_tab_signin"),
             ) { Text("Sign In") }
             SegmentedButton(
-              selected = isSignUp,
-              onClick = { isSignUp = true },
+              selected = mode == 1,
+              onClick = { mode = 1; onClearMessages() },
               shape = SegmentedButtonDefaults.itemShape(1, 2),
+              modifier = Modifier.testTag("auth_tab_register"),
             ) { Text("Register") }
           }
 
-          if (isSignUp) {
+          if (mode == 1) {
             OutlinedTextField(
               value = fullName,
               onValueChange = { fullName = it },
               label = { Text("Full Name") },
               singleLine = true,
-              modifier = Modifier.fillMaxWidth(),
+              modifier = Modifier.fillMaxWidth().testTag("auth_fullname_input"),
             )
             Text(
-              "New accounts always start as Teacher. Only an Admin can assign Admin access in Supabase or the Admin Panel.",
+              "Your password is saved securely with Supabase Auth. New accounts start as pending Teacher accounts until approved by an Admin.",
               style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+
+          if (mode == 2) {
+            Text(
+              "Enter your account email and we will send a password reset link pointing to this app (never localhost).",
+              style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
@@ -232,39 +289,138 @@ fun AccountAuthDialog(
             onValueChange = { email = it },
             label = { Text("Email") },
             singleLine = true,
+            isError = email.isNotBlank() && !validEmail,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
             modifier = Modifier.fillMaxWidth().testTag("auth_email_input"),
           )
-          OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth().testTag("auth_password_input"),
-          )
+
+          if (mode != 2) {
+            OutlinedTextField(
+              value = password,
+              onValueChange = { password = it },
+              label = { Text("Password") },
+              singleLine = true,
+              visualTransformation = if (showPassword) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              trailingIcon = {
+                androidx.compose.material3.IconButton(onClick = { showPassword = !showPassword }) {
+                  Icon(
+                    imageVector = if (showPassword) androidx.compose.material.icons.Icons.Default.VisibilityOff else androidx.compose.material.icons.Icons.Default.Visibility,
+                    contentDescription = if (showPassword) "Hide password" else "Show password",
+                  )
+                }
+              },
+              modifier = Modifier.fillMaxWidth().testTag("auth_password_input"),
+            )
+          }
+
+          if (mode == 1) {
+            OutlinedTextField(
+              value = confirmPassword,
+              onValueChange = { confirmPassword = it },
+              label = { Text("Confirm Password") },
+              singleLine = true,
+              isError = registerMismatch,
+              visualTransformation = if (showConfirmPassword) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              trailingIcon = {
+                androidx.compose.material3.IconButton(onClick = { showConfirmPassword = !showConfirmPassword }) {
+                  Icon(
+                    imageVector = if (showConfirmPassword) androidx.compose.material.icons.Icons.Default.VisibilityOff else androidx.compose.material.icons.Icons.Default.Visibility,
+                    contentDescription = if (showConfirmPassword) "Hide confirm password" else "Show confirm password",
+                  )
+                }
+              },
+              supportingText = {
+                if (registerMismatch) {
+                  Text("Passwords do not match.", color = MaterialTheme.colorScheme.error)
+                }
+              },
+              modifier = Modifier.fillMaxWidth().testTag("auth_confirm_password_input"),
+            )
+          }
+
+          if (mode == 0) {
+            TextButton(
+              onClick = { mode = 2; onClearMessages() },
+              modifier = Modifier.align(Alignment.End).testTag("forgot_password_button"),
+            ) {
+              Text("Forgot Password?")
+            }
+          }
+
+          if (mode == 2) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              TextButton(onClick = { mode = 0; onClearMessages() }) {
+                Text("Back to Sign In")
+              }
+              TextButton(
+                onClick = { onOpenResetScreen(email, false) },
+                modifier = Modifier.testTag("have_reset_code_button"),
+              ) {
+                Text("Enter Code / Link")
+              }
+            }
+          }
+
+          if (!authSuccess.isNullOrBlank()) {
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = AttendanceColors.present(dark).bg,
+              modifier = Modifier.fillMaxWidth().testTag("auth_success_banner"),
+            ) {
+              Text(
+                authSuccess,
+                style = MaterialTheme.typography.bodySmall,
+                color = AttendanceColors.present(dark).fg,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(10.dp),
+              )
+            }
+          }
 
           if (!authError.isNullOrBlank()) {
-            Text(authError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            Text(
+              authError,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.error,
+              modifier = Modifier.testTag("auth_error_text"),
+            )
           }
         }
       }
     },
     confirmButton = {
       if (session == null) {
+        val enabled = when (mode) {
+          1 -> !authLoading && fullName.isNotBlank() && validEmail && password.length >= 6 && password == confirmPassword
+          2 -> !authLoading && validEmail && SupabaseConfig.isConfigured
+          else -> !authLoading && validEmail && password.isNotEmpty()
+        }
         Button(
           onClick = {
-            if (isSignUp) onSignUpTeacher(fullName, email, password)
-            else onSignIn(email, password)
+            when (mode) {
+              1 -> onSignUpTeacher(fullName, email, password, confirmPassword)
+              2 -> onRequestPasswordReset(email)
+              else -> onSignIn(email, password)
+            }
           },
-          enabled = !authLoading && email.isNotBlank() && password.length >= 6 && (!isSignUp || fullName.isNotBlank()),
+          enabled = enabled,
           modifier = Modifier.testTag("auth_submit_button"),
         ) {
           if (authLoading) {
             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
           } else {
-            Text(if (isSignUp) "Create Account" else "Sign In")
+            Text(
+              when (mode) {
+                1 -> "Create Account"
+                2 -> "Send Reset Link"
+                else -> "Sign In"
+              }
+            )
           }
         }
       } else {

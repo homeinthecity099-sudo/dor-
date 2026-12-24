@@ -210,3 +210,43 @@ interface CachedAssignmentDao {
   @Query("DELETE FROM cached_assignments")
   suspend fun clearAll()
 }
+
+@Dao
+interface PendingDeletionDao {
+  @Query("SELECT * FROM pending_deletions ORDER BY clientUpdatedAt ASC")
+  suspend fun getAllOnce(): List<PendingDeletionEntity>
+
+  @Query("SELECT COUNT(*) FROM pending_deletions")
+  fun observeCount(): Flow<Int>
+
+  @Query(
+    "SELECT * FROM pending_deletions WHERE studentId = :studentId AND date = :date " +
+      "AND shift = :shift AND period = :period LIMIT 1"
+  )
+  suspend fun getBySlot(studentId: Long, date: String, shift: Int, period: Int): PendingDeletionEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: PendingDeletionEntity): Long
+
+  @Query(
+    "DELETE FROM pending_deletions WHERE studentId = :studentId AND date = :date " +
+      "AND shift = :shift AND period = :period"
+  )
+  suspend fun deleteBySlot(studentId: Long, date: String, shift: Int, period: Int)
+
+  @Query("DELETE FROM pending_deletions WHERE id = :id")
+  suspend fun deleteById(id: Long)
+}
+
+@Dao
+interface CachedServerAuditDao {
+  @Query("SELECT * FROM cached_server_audit ORDER BY eventTime DESC LIMIT 200")
+  fun observeRecent(): Flow<List<CachedServerAuditEntity>>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(logs: List<CachedServerAuditEntity>)
+
+  @Query("DELETE FROM cached_server_audit")
+  suspend fun clearAll()
+}
+

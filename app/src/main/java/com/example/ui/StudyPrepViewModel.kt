@@ -6,8 +6,18 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.cloud.AppReleaseInfo
+import com.example.cloud.AppUpdateManager
+import com.example.cloud.AppUpdateUiState
+import com.example.cloud.AppUpdateValidator
+import com.example.cloud.AuthRedirectParser
+import com.example.cloud.AuthRedirectPayload
+import com.example.cloud.InstallLaunchResult
 import com.example.cloud.SessionStore
+import com.example.cloud.SignUpResult
 import com.example.cloud.SupabaseClient
+import com.example.cloud.SupabaseConfig
 import com.example.cloud.SyncManager
 import com.example.cloud.UserRole
 import com.example.cloud.UserSession
@@ -18,6 +28,7 @@ import com.example.data.BackupLogEntity
 import com.example.data.CachedAssignmentEntity
 import com.example.data.CachedProfileEntity
 import com.example.data.CachedRoomEntity
+import com.example.data.CachedServerAuditEntity
 import com.example.data.DatabaseHealth
 import com.example.data.SessionDateEntity
 import com.example.data.SettingsEntity
@@ -63,6 +74,7 @@ data class StudyPrepUiState(
   val settings: SettingsEntity = SettingsEntity(),
   val backupLogs: List<BackupLogEntity> = emptyList(),
   val auditLogs: List<AuditLogEntity> = emptyList(),
+  val serverAuditLogs: List<CachedServerAuditEntity> = emptyList(),
   val health: DatabaseHealth = DatabaseHealth(),
   val canUndo: Boolean = false,
   val strings: UiStrings = StringsI18n.english,
@@ -74,12 +86,20 @@ data class StudyPrepUiState(
   val assignments: List<CachedAssignmentEntity> = emptyList(),
   val authLoading: Boolean = false,
   val authError: String? = null,
+  val authSuccess: String? = null,
+  val openAuthDialogForgotMode: Boolean = false,
+  val authDialogOpenSignal: Long = 0L,
+  val passwordReset: PasswordResetState = PasswordResetState(),
+  val updateState: AppUpdateUiState = AppUpdateUiState.Idle,
 ) {
   val activeStudents: List<StudentEntity>
     get() = students.filter { !it.isArchived }
 
   val isTeacherRestricted: Boolean
-    get() = session != null && session.role == UserRole.TEACHER
+    get() = session != null && (!session.isActive || session.role == UserRole.TEACHER)
+
+  val isPendingApproval: Boolean
+    get() = session != null && !session.isActive
 
   val availableClasses: List<String>
     get() = allStudentsUnscoped.mapNotNull { it.gradeClass.trim().takeIf(String::isNotEmpty) }.distinct().sorted()
@@ -98,6 +118,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   private val supabase = SupabaseClient()
   private val sessionStore = SessionStore(application)
   private val syncManager = SyncManager(application, database, supabase, sessionStore, viewModelScope)
+  private val appUpdateManager = AppUpdateManager(application)
 
   private val _destination = MutableStateFlow(AppDestination.DASHBOARD)
   private val _selectedDate = MutableStateFlow(DateUtils.today())
@@ -106,6 +127,12 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   private val _backupPreview = MutableStateFlow<BackupPreview?>(null)
   private val _authLoading = MutableStateFlow(false)
   private val _authError = MutableStateFlow<String?>(null)
+  private val _authSuccess = MutableStateFlow<String?>(null)
+  private val _openAuthForgot = MutableStateFlow(false)
+  private val _authDialogSignal = MutableStateFlow(0L)
+  private val _passwordReset = MutableStateFlow(PasswordResetState())
+  private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+  private var autoUpdateCheckDone = false
 
   private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 10)
   val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -122,10 +149,11 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   private val metaData = combine(
     repository.backupLogs,
     repository.auditLogs,
+    repository.serverAuditLogs,
+    repository.pendingDeletionsCount,
     repository.health,
-    repository.canUndo,
-  ) { backupLogs, auditLogs, health, canUndo ->
-    QuadMeta(backupLogs, auditLogs, health, canUndo)
+  ) { backupLogs, auditLogs, serverAuditLogs, pendingDeletes, health ->
+    MetaState(backupLogs, auditLogs, serverAuditLogs, pendingDeletes, health)
   }
 
   private val cloudData = combine(
@@ -148,22 +176,44 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     NavState(dest, date, shift, importPrev, backupPrev)
   }
 
-  private val authUiData = combine(_authLoading, _authError) { loading, err -> loading to err }
+  private val authUiData = combine(
+    _authLoading,
+    _authError,
+    _authSuccess,
+    _openAuthForgot,
+    _authDialogSignal,
+  ) { loading, err, success, forgot, signal ->
+    AuthUiState(loading, err, success, forgot, signal)
+  }
 
-  val uiState: StateFlow<StudyPrepUiState> = combine(baseData, metaData, cloudData, navData, authUiData) { base, meta, cloud, nav, authUi ->
+  private val resetAndUndoData = combine(_passwordReset, repository.canUndo, _updateState) { reset, canUndo, updateState ->
+    Triple(reset, canUndo, updateState)
+  }
+
+  private val combinedAuthData = combine(authUiData, resetAndUndoData) { authUi, triple ->
+    CombinedAuthExtras(authUi, triple.first, triple.second, triple.third)
+  }
+
+  val uiState: StateFlow<StudyPrepUiState> = combine(baseData, metaData, cloudData, navData, combinedAuthData) { base, meta, cloud, nav, authPack ->
+    val authUi = authPack.authUi
+    val resetState = authPack.resetState
+    val canUndoVal = authPack.canUndo
+    val updateUiState = authPack.updateState
     val allDates = AttendanceCalculator.collectDistinctDates(
       sessionDates = base.dates.map { it.date },
       records = base.attendance,
       fallbackDate = nav.date,
     )
-    // Role-based scoping: Teachers see only assigned students; Admins and offline local users see all.
-    val visibleStudents = if (cloud.session != null && cloud.session.role == UserRole.TEACHER) {
-      AttendanceCalculator.filterStudentsForTeacher(base.students, cloud.assignments, cloud.session.userId)
-    } else {
-      base.students
-    }
+    // Role + approval scoping matching Supabase RLS:
+    // Offline local users see all local records; inactive users see none; Teachers see only assigned students.
+    val visibleStudents = AttendanceCalculator.filterStudentsForSession(
+      students = base.students,
+      assignments = cloud.assignments,
+      session = cloud.session,
+    )
     val pendingCount = base.students.count { it.syncState != SyncStates.SYNCED } +
-      base.attendance.count { it.syncState != SyncStates.SYNCED }
+      base.attendance.count { it.syncState != SyncStates.SYNCED } +
+      meta.pendingDeletionsCount
 
     val enrichedHealth = meta.health.copy(
       isSyncing = cloud.syncStatus.isSyncing,
@@ -186,8 +236,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       settings = base.settings,
       backupLogs = meta.backupLogs,
       auditLogs = meta.auditLogs,
+      serverAuditLogs = meta.serverAuditLogs,
       health = enrichedHealth,
-      canUndo = meta.canUndo,
+      canUndo = canUndoVal,
       strings = StringsI18n.forLanguage(base.settings.language),
       importPreview = nav.importPreview,
       backupPreview = nav.backupPreview,
@@ -195,8 +246,13 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       profiles = cloud.profiles,
       rooms = cloud.rooms,
       assignments = cloud.assignments,
-      authLoading = authUi.first,
-      authError = authUi.second,
+      authLoading = authUi.loading,
+      authError = authUi.error,
+      authSuccess = authUi.success,
+      openAuthDialogForgotMode = authUi.forgot,
+      authDialogOpenSignal = authUi.dialogSignal,
+      passwordReset = resetState,
+      updateState = updateUiState,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -210,6 +266,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       syncManager.startMonitoring()
       if (sessionStore.getCurrent() != null) {
         syncManager.syncNow()
+        checkForUpdates(userInitiated = false)
       }
     }
   }
@@ -251,12 +308,20 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       _authLoading.value = true
       _authError.value = null
+      _authSuccess.value = null
       supabase.signIn(email, password)
         .onSuccess { session ->
           sessionStore.save(session)
           _authLoading.value = false
-          emit("Signed in as ${session.fullName} (${session.role.name}).")
+          if (!session.isActive) {
+            emit("Signed in — account is pending Admin approval before cloud sync is enabled.")
+          } else {
+            emit("Signed in as ${session.fullName} (${session.role.name}).")
+          }
           syncManager.syncNow()
+          if (session.isActive && !autoUpdateCheckDone) {
+            checkForUpdates(userInitiated = false)
+          }
         }
         .onFailure { err ->
           _authLoading.value = false
@@ -265,25 +330,252 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun signUpTeacher(fullName: String, email: String, password: String) {
+  fun signUpTeacher(fullName: String, email: String, password: String, confirmPassword: String) {
+    val mismatch = AuthRedirectParser.validateNewPassword(password, confirmPassword)
+    if (mismatch != null) {
+      _authError.value = mismatch
+      return
+    }
     viewModelScope.launch {
       _authLoading.value = true
       _authError.value = null
-      supabase.signUpTeacher(email, password, fullName)
-        .onSuccess { session ->
+      _authSuccess.value = null
+      supabase.signUpTeacher(
+        email = email,
+        password = password,
+        fullName = fullName,
+        redirectTo = SupabaseConfig.recoveryRedirectUrl,
+      )
+        .onSuccess { result ->
           _authLoading.value = false
-          if (session != null) {
-            sessionStore.save(session)
-            emit("Teacher account created and signed in.")
-            syncManager.syncNow()
-          } else {
-            emit("Account created! Confirm your email, then sign in.")
+          when (result) {
+            is SignUpResult.SignedIn -> {
+              sessionStore.save(result.session)
+              if (!result.session.isActive) {
+                emit("Teacher account created! Pending Admin approval to sync.")
+              } else {
+                emit("Teacher account created and signed in.")
+                syncManager.syncNow()
+              }
+            }
+            is SignUpResult.EmailConfirmationRequired -> {
+              val msg = "Account created! Confirm ${result.email} from your inbox, then sign in (Admin approval is required before syncing)."
+              _authSuccess.value = msg
+              emit(msg)
+            }
+            is SignUpResult.AlreadyRegistered -> {
+              _authError.value = "An account with ${result.email} already exists. Use Sign In or Forgot Password."
+            }
           }
         }
         .onFailure { err ->
           _authLoading.value = false
           _authError.value = err.message ?: "Registration failed."
         }
+    }
+  }
+
+  fun requestPasswordReset(email: String) {
+    val cleanEmail = AuthRedirectParser.normalizeEmail(email)
+    if (!AuthRedirectParser.isValidEmail(cleanEmail)) {
+      _authError.value = "Enter a valid email address."
+      return
+    }
+    viewModelScope.launch {
+      _authLoading.value = true
+      _authError.value = null
+      _authSuccess.value = null
+      val pkce = AuthRedirectParser.generatePkcePair()
+      sessionStore.savePkceRecoveryState(pkce.codeVerifier, cleanEmail)
+      supabase.sendPasswordResetEmail(
+        email = cleanEmail,
+        redirectTo = SupabaseConfig.recoveryRedirectUrl,
+        codeChallenge = pkce.codeChallenge,
+      )
+        .onSuccess {
+          _authLoading.value = false
+          val msg = "Password reset link sent to $cleanEmail. Open the link on this phone, or tap 'Enter Code / Link'."
+          _authSuccess.value = msg
+          _passwordReset.update { it.copy(email = cleanEmail, error = null) }
+          emit("Reset email sent. Check your inbox (and spam folder).")
+        }
+        .onFailure { err ->
+          _authLoading.value = false
+          sessionStore.clearPkceRecoveryState()
+          _authError.value = err.message ?: "Could not send password reset email."
+        }
+    }
+  }
+
+  fun openResetPasswordScreen(email: String = "", forCurrentUser: Boolean = false) {
+    val current = sessionStore.getCurrent()
+    val safeEmail = email.ifBlank { current?.email.orEmpty() }.ifBlank { sessionStore.getPendingRecoveryEmail() }
+    _passwordReset.value = PasswordResetState(
+      isActive = true,
+      recoveryAccessToken = if (forCurrentUser) current?.accessToken else null,
+      email = safeEmail,
+      isSignedInChangePassword = forCurrentUser && current != null,
+    )
+    _destination.value = AppDestination.RESET_PASSWORD
+  }
+
+  fun closeResetPasswordScreen() {
+    _passwordReset.value = PasswordResetState()
+    if (_destination.value == AppDestination.RESET_PASSWORD) {
+      _destination.value = AppDestination.DASHBOARD
+    }
+  }
+
+  fun requestNewLinkFromReset(email: String) {
+    _passwordReset.value = PasswordResetState(email = email)
+    _destination.value = AppDestination.DASHBOARD
+    _authError.value = null
+    _authSuccess.value = null
+    _openAuthForgot.value = true
+    _authDialogSignal.value = System.currentTimeMillis()
+  }
+
+  fun handleAuthRedirectUri(rawUri: String, allowPastedFallback: Boolean = false) {
+    val payload = AuthRedirectParser.parseRedirectUri(rawUri, allowPastedFallback) ?: return
+    val fallbackEmail = sessionStore.getPendingRecoveryEmail()
+    when (payload) {
+      is AuthRedirectPayload.RecoverySession -> {
+        _passwordReset.value = PasswordResetState(
+          isActive = true,
+          recoveryAccessToken = payload.accessToken,
+          email = fallbackEmail,
+          error = null,
+        )
+        _destination.value = AppDestination.RESET_PASSWORD
+        emit("Recovery link verified. Set your new password.")
+      }
+      is AuthRedirectPayload.RecoveryTokenHash -> {
+        _passwordReset.value = PasswordResetState(
+          isActive = true,
+          email = payload.email.ifBlank { fallbackEmail },
+          isLoading = true,
+        )
+        _destination.value = AppDestination.RESET_PASSWORD
+        viewModelScope.launch {
+          supabase.verifyRecoveryOtp(email = payload.email, tokenHash = payload.tokenHash)
+            .onSuccess { session ->
+              _passwordReset.update {
+                it.copy(
+                  recoveryAccessToken = session.accessToken,
+                  email = session.email.ifBlank { it.email },
+                  isLoading = false,
+                  error = null,
+                )
+              }
+            }
+            .onFailure { err ->
+              _passwordReset.update {
+                it.copy(isLoading = false, error = err.message ?: "Reset link could not be verified.")
+              }
+            }
+        }
+      }
+      is AuthRedirectPayload.RecoveryPkceCode -> {
+        val verifier = sessionStore.getPkceVerifier().orEmpty()
+        _passwordReset.value = PasswordResetState(
+          isActive = true,
+          email = fallbackEmail,
+          isLoading = true,
+        )
+        _destination.value = AppDestination.RESET_PASSWORD
+        viewModelScope.launch {
+          supabase.exchangePkceCode(payload.code, verifier)
+            .onSuccess { session ->
+              sessionStore.clearPkceRecoveryState()
+              _passwordReset.update {
+                it.copy(
+                  recoveryAccessToken = session.accessToken,
+                  email = session.email.ifBlank { it.email },
+                  isLoading = false,
+                  error = null,
+                )
+              }
+            }
+            .onFailure { err ->
+              _passwordReset.update {
+                it.copy(isLoading = false, error = err.message ?: "Recovery link could not be verified.")
+              }
+            }
+        }
+      }
+      is AuthRedirectPayload.EmailConfirmed -> {
+        emit("Email verified! You can sign in now (Admin approval is required before syncing).")
+        _openAuthForgot.value = false
+        _authSuccess.value = "Email confirmed! Sign in with your password below."
+        _authDialogSignal.value = System.currentTimeMillis()
+      }
+      is AuthRedirectPayload.Error -> {
+        _passwordReset.value = PasswordResetState(
+          isActive = true,
+          email = fallbackEmail,
+          error = payload.message,
+        )
+        _destination.value = AppDestination.RESET_PASSWORD
+      }
+    }
+  }
+
+  fun submitPasswordReset(
+    newPassword: String,
+    confirmPassword: String,
+    manualEmail: String = "",
+    manualCode: String = "",
+    pastedLink: String = "",
+  ) {
+    val validation = AuthRedirectParser.validateNewPassword(newPassword, confirmPassword)
+    if (validation != null) {
+      _passwordReset.update { it.copy(error = validation) }
+      return
+    }
+    viewModelScope.launch {
+      _passwordReset.update { it.copy(isLoading = true, error = null, successMessage = null) }
+      try {
+        var token = _passwordReset.value.recoveryAccessToken
+        if (token.isNullOrBlank()) {
+          if (pastedLink.isNotBlank()) {
+            val parsed = AuthRedirectParser.parseRedirectUri(pastedLink, allowPastedFallback = true)
+            token = when (parsed) {
+              is AuthRedirectPayload.RecoverySession -> parsed.accessToken
+              is AuthRedirectPayload.RecoveryTokenHash ->
+                supabase.verifyRecoveryOtp(email = parsed.email, tokenHash = parsed.tokenHash).getOrThrow().accessToken
+              is AuthRedirectPayload.RecoveryPkceCode -> {
+                val verifier = sessionStore.getPkceVerifier().orEmpty()
+                supabase.exchangePkceCode(parsed.code, verifier).getOrThrow().accessToken
+              }
+              is AuthRedirectPayload.Error -> error(parsed.message)
+              else -> error("Could not find a valid recovery token inside that link.")
+            }
+          } else {
+            val verified = supabase.verifyRecoveryOtp(email = manualEmail, token = manualCode).getOrThrow()
+            token = verified.accessToken
+            _passwordReset.update { it.copy(email = verified.email.ifBlank { manualEmail }) }
+          }
+        }
+
+        supabase.updatePassword(token, newPassword).getOrThrow()
+        sessionStore.clearPkceRecoveryState()
+        val wasChangePassword = _passwordReset.value.isSignedInChangePassword
+        _passwordReset.value = PasswordResetState()
+        _destination.value = AppDestination.DASHBOARD
+        if (wasChangePassword) {
+          emit("Password updated successfully.")
+        } else {
+          _openAuthForgot.value = false
+          _authError.value = null
+          _authSuccess.value = "Password updated! Sign in with your new password."
+          _authDialogSignal.value = System.currentTimeMillis()
+          emit("Password updated! Sign in with your new password.")
+        }
+      } catch (e: Exception) {
+        _passwordReset.update {
+          it.copy(isLoading = false, error = e.message ?: "Failed to update password.")
+        }
+      }
     }
   }
 
@@ -295,12 +587,15 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       }
       sessionStore.clear()
       _authError.value = null
+      _authSuccess.value = null
       emit("Signed out. All local SQLite records remain safe on this device.")
     }
   }
 
   fun clearAuthError() {
     _authError.value = null
+    _authSuccess.value = null
+    _openAuthForgot.value = false
   }
 
   fun syncNow() {
@@ -319,10 +614,22 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
 
   // --- Admin Management (Rooms, Teachers, Roles, Assignments) ---
 
+  private fun requireActiveAdmin(session: UserSession): Boolean {
+    if (!session.isActive) {
+      emit("Account is pending Admin approval.")
+      return false
+    }
+    if (session.role != UserRole.ADMIN) {
+      emit("Admin access required.")
+      return false
+    }
+    return true
+  }
+
   fun saveRoom(roomNumber: String, floor: String, capacity: Int, notes: String) {
     viewModelScope.launch {
       val session = syncManager.getValidSession().getOrElse { emit(it.message ?: "Sign in required."); return@launch }
-      if (session.role != UserRole.ADMIN) { emit("Admin access required."); return@launch }
+      if (!requireActiveAdmin(session)) return@launch
       supabase.upsertRoom(session.accessToken, roomNumber, floor, capacity, notes)
         .onSuccess {
           emit("Room $roomNumber saved.")
@@ -335,7 +642,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   fun deleteRoom(room: CachedRoomEntity) {
     viewModelScope.launch {
       val session = syncManager.getValidSession().getOrElse { emit(it.message ?: "Sign in required."); return@launch }
-      if (session.role != UserRole.ADMIN) { emit("Admin access required."); return@launch }
+      if (!requireActiveAdmin(session)) return@launch
       supabase.deleteRoom(session.accessToken, room.id)
         .onSuccess {
           emit("Deleted Room ${room.roomNumber}.")
@@ -348,10 +655,11 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateTeacherRole(profile: CachedProfileEntity, role: UserRole, isActive: Boolean) {
     viewModelScope.launch {
       val session = syncManager.getValidSession().getOrElse { emit(it.message ?: "Sign in required."); return@launch }
-      if (session.role != UserRole.ADMIN) { emit("Admin access required."); return@launch }
+      if (!requireActiveAdmin(session)) return@launch
       supabase.updateUserRoleOrActive(session.accessToken, profile.id, role, isActive)
         .onSuccess {
-          emit("Updated ${profile.fullName.ifBlank { profile.email }} -> ${role.name}")
+          val statusText = if (isActive) "Active" else "Pending/Inactive"
+          emit("Updated ${profile.fullName.ifBlank { profile.email }} -> ${role.name} ($statusText)")
           syncManager.syncNow()
         }
         .onFailure { emit("Update failed: ${it.message}") }
@@ -367,7 +675,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   ) {
     viewModelScope.launch {
       val session = syncManager.getValidSession().getOrElse { emit(it.message ?: "Sign in required."); return@launch }
-      if (session.role != UserRole.ADMIN) { emit("Admin access required."); return@launch }
+      if (!requireActiveAdmin(session)) return@launch
       supabase.createAssignment(session.accessToken, teacherId, studentRemoteId, gradeClass, groupName, room)
         .onSuccess {
           emit("Assignment saved.")
@@ -380,7 +688,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   fun deleteAssignment(assignment: CachedAssignmentEntity) {
     viewModelScope.launch {
       val session = syncManager.getValidSession().getOrElse { emit(it.message ?: "Sign in required."); return@launch }
-      if (session.role != UserRole.ADMIN) { emit("Admin access required."); return@launch }
+      if (!requireActiveAdmin(session)) return@launch
       supabase.deleteAssignment(session.accessToken, assignment.id)
         .onSuccess {
           emit("Assignment removed.")
@@ -711,6 +1019,201 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  // --- Self-Hosted App Updates (Supabase private bucket, no Google Play / Firebase) ---
+
+  fun checkForUpdates(userInitiated: Boolean = true) {
+    val currentState = _updateState.value
+    if (currentState is AppUpdateUiState.Checking ||
+      currentState is AppUpdateUiState.Downloading ||
+      currentState is AppUpdateUiState.Verifying
+    ) {
+      return
+    }
+    if (!userInitiated && autoUpdateCheckDone) return
+    autoUpdateCheckDone = true
+
+    viewModelScope.launch {
+      if (!appUpdateManager.isConfigured()) {
+        if (userInitiated) {
+          _updateState.value = AppUpdateUiState.Error(
+            message = "Supabase is not configured in this build.",
+            showDialog = false,
+          )
+          emit("Supabase is not configured in this build.")
+        }
+        return@launch
+      }
+
+      val session = syncManager.getValidSession().getOrElse { err ->
+        if (userInitiated) {
+          val msg = "Please sign in with an approved account to check for updates."
+          _updateState.value = AppUpdateUiState.Error(message = msg, showDialog = false)
+          emit(msg)
+        }
+        return@launch
+      }
+
+      if (!session.isActive) {
+        if (userInitiated) {
+          val msg = "Your account is pending Admin approval before updates can be downloaded."
+          _updateState.value = AppUpdateUiState.Error(message = msg, showDialog = false)
+          emit(msg)
+        }
+        return@launch
+      }
+
+      if (userInitiated) {
+        _updateState.value = AppUpdateUiState.Checking
+      }
+
+      val installedCode = BuildConfig.VERSION_CODE
+      val installedName = BuildConfig.VERSION_NAME
+
+      appUpdateManager.fetchLatestRelease(session.accessToken)
+        .onSuccess { latest ->
+          if (AppUpdateValidator.isUpdateAvailable(installedCode, latest) && latest != null) {
+            _updateState.value = AppUpdateUiState.Available(
+              release = latest,
+              installedVersionCode = installedCode,
+              installedVersionName = installedName,
+            )
+          } else {
+            _updateState.value = AppUpdateUiState.UpToDate(System.currentTimeMillis())
+            if (userInitiated) {
+              emit("Study Prep Attendance v$installedName ($installedCode) is up to date.")
+            }
+          }
+        }
+        .onFailure { err ->
+          if (userInitiated) {
+            val msg = err.message ?: "Could not check for updates."
+            _updateState.value = AppUpdateUiState.Error(
+              message = msg,
+              release = null,
+              installedVersionCode = installedCode,
+              installedVersionName = installedName,
+              showDialog = false,
+            )
+            emit(msg)
+          }
+        }
+    }
+  }
+
+  fun startUpdateDownload(release: AppReleaseInfo) {
+    val currentState = _updateState.value
+    if (currentState is AppUpdateUiState.Downloading || currentState is AppUpdateUiState.Verifying) {
+      return
+    }
+    val installedCode = BuildConfig.VERSION_CODE
+    val installedName = BuildConfig.VERSION_NAME
+
+    viewModelScope.launch {
+      val session = syncManager.getValidSession().getOrElse { err ->
+        _updateState.value = AppUpdateUiState.Error(
+          message = err.message ?: "Please sign in again to download the update.",
+          release = release,
+          installedVersionCode = installedCode,
+          installedVersionName = installedName,
+          showDialog = true,
+        )
+        return@launch
+      }
+
+      _updateState.value = AppUpdateUiState.Downloading(
+        release = release,
+        installedVersionCode = installedCode,
+        installedVersionName = installedName,
+        progress = 0f,
+        bytesRead = 0L,
+        totalBytes = release.fileSizeBytes,
+      )
+
+      appUpdateManager.downloadAndVerifyApk(
+        release = release,
+        accessToken = session.accessToken,
+        installedVersionCode = installedCode,
+        onProgress = { progress, bytesRead, totalBytes ->
+          _updateState.value = AppUpdateUiState.Downloading(
+            release = release,
+            installedVersionCode = installedCode,
+            installedVersionName = installedName,
+            progress = progress,
+            bytesRead = bytesRead,
+            totalBytes = totalBytes,
+          )
+        },
+        onVerifying = {
+          _updateState.value = AppUpdateUiState.Verifying(
+            release = release,
+            installedVersionCode = installedCode,
+            installedVersionName = installedName,
+          )
+        },
+      ).onSuccess { apkFile ->
+        val ready = AppUpdateUiState.ReadyToInstall(
+          release = release,
+          installedVersionCode = installedCode,
+          installedVersionName = installedName,
+          apkFile = apkFile,
+          needsUnknownSourcesPermission = !appUpdateManager.canRequestPackageInstalls(),
+        )
+        _updateState.value = ready
+        if (!ready.needsUnknownSourcesPermission) {
+          installReadyUpdate(ready)
+        }
+      }.onFailure { err ->
+        _updateState.value = AppUpdateUiState.Error(
+          message = err.message ?: "Failed to download and verify the update APK.",
+          release = release,
+          installedVersionCode = installedCode,
+          installedVersionName = installedName,
+          showDialog = true,
+        )
+      }
+    }
+  }
+
+  fun installReadyUpdate(ready: AppUpdateUiState.ReadyToInstall) {
+    when (val result = appUpdateManager.launchInstaller(ready.apkFile)) {
+      InstallLaunchResult.Launched -> {
+        emit("Opening Android installer to upgrade to v${ready.release.versionName}…")
+        _updateState.value = ready.copy(needsUnknownSourcesPermission = false)
+      }
+      InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+        _updateState.value = ready.copy(needsUnknownSourcesPermission = true)
+      }
+      is InstallLaunchResult.Failed -> {
+        _updateState.value = AppUpdateUiState.Error(
+          message = result.message,
+          release = ready.release,
+          installedVersionCode = ready.installedVersionCode,
+          installedVersionName = ready.installedVersionName,
+          showDialog = true,
+        )
+      }
+    }
+  }
+
+  fun getUnknownSourcesSettingsIntent(): Intent? = appUpdateManager.createUnknownSourcesSettingsIntent()
+
+  fun retryInstallAfterUnknownSourcesSettings() {
+    val ready = _updateState.value as? AppUpdateUiState.ReadyToInstall ?: return
+    if (appUpdateManager.canRequestPackageInstalls()) {
+      installReadyUpdate(ready.copy(needsUnknownSourcesPermission = false))
+    }
+  }
+
+  fun dismissUpdateDialog() {
+    when (val current = _updateState.value) {
+      is AppUpdateUiState.Available,
+      is AppUpdateUiState.ReadyToInstall,
+      -> _updateState.value = AppUpdateUiState.Idle
+      is AppUpdateUiState.Error -> _updateState.value = current.copy(showDialog = false)
+      else -> Unit
+    }
+  }
+
   fun showMessage(msg: String) = emit(msg)
 
   private fun emit(msg: String) {
@@ -724,11 +1227,12 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     val settings: SettingsEntity,
   )
 
-  private data class QuadMeta(
+  private data class MetaState(
     val backupLogs: List<BackupLogEntity>,
     val auditLogs: List<AuditLogEntity>,
+    val serverAuditLogs: List<CachedServerAuditEntity>,
+    val pendingDeletionsCount: Int,
     val health: DatabaseHealth,
-    val canUndo: Boolean,
   )
 
   private data class CloudState(
@@ -746,4 +1250,29 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     val importPreview: ImportPreviewResult?,
     val backupPreview: BackupPreview?,
   )
+
+  private data class AuthUiState(
+    val loading: Boolean,
+    val error: String?,
+    val success: String?,
+    val forgot: Boolean,
+    val dialogSignal: Long,
+  )
+
+  private data class CombinedAuthExtras(
+    val authUi: AuthUiState,
+    val resetState: PasswordResetState,
+    val canUndo: Boolean,
+    val updateState: AppUpdateUiState,
+  )
 }
+
+data class PasswordResetState(
+  val isActive: Boolean = false,
+  val recoveryAccessToken: String? = null,
+  val email: String = "",
+  val isSignedInChangePassword: Boolean = false,
+  val isLoading: Boolean = false,
+  val error: String? = null,
+  val successMessage: String? = null,
+)
