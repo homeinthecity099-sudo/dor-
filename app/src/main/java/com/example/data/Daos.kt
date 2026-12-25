@@ -87,6 +87,7 @@ interface AttendanceDao {
 
   @Query(
     "UPDATE attendance SET remoteId = :remoteId, syncState = :syncState, " +
+      "serverSyncedAt = CASE WHEN :serverSyncedAt > 0 THEN :serverSyncedAt ELSE serverSyncedAt END, " +
       "recordedById = CASE WHEN :recordedById != '' THEN :recordedById ELSE recordedById END, " +
       "recordedByName = CASE WHEN :recordedByName != '' THEN :recordedByName ELSE recordedByName END " +
       "WHERE id = :id"
@@ -97,15 +98,33 @@ interface AttendanceDao {
     syncState: String,
     recordedById: String,
     recordedByName: String,
+    serverSyncedAt: Long = 0L,
+  )
+
+  @Query(
+    "UPDATE attendance SET isFinalized = 1, finalizedAt = :finalizedAt, " +
+      "finalizedById = :finalizedById, finalizedByName = :finalizedByName, " +
+      "updatedAt = :updatedAt, syncState = 'PENDING' " +
+      "WHERE studentId = :studentId AND date = :date AND shift = :shift AND period = :period"
+  )
+  suspend fun finalizeRecord(
+    studentId: Long,
+    date: String,
+    shift: Int,
+    period: Int,
+    finalizedAt: Long,
+    finalizedById: String,
+    finalizedByName: String,
+    updatedAt: Long,
   )
 
   @Query(
     "DELETE FROM attendance WHERE studentId = :studentId AND date = :date " +
-      "AND shift = :shift AND period = :period"
+      "AND shift = :shift AND period = :period AND isFinalized = 0"
   )
   suspend fun deleteRecord(studentId: Long, date: String, shift: Int, period: Int)
 
-  @Query("DELETE FROM attendance WHERE date = :date AND shift = :shift")
+  @Query("DELETE FROM attendance WHERE date = :date AND shift = :shift AND isFinalized = 0")
   suspend fun deleteForDateAndShift(date: String, shift: Int)
 
   @Query("DELETE FROM attendance")
@@ -249,4 +268,126 @@ interface CachedServerAuditDao {
   @Query("DELETE FROM cached_server_audit")
   suspend fun clearAll()
 }
+
+@Dao
+interface DepartureScheduleDao {
+  @Query("SELECT * FROM departure_schedules ORDER BY dayOfWeek ASC, session ASC")
+  fun observeAll(): Flow<List<DepartureScheduleEntity>>
+
+  @Query("SELECT * FROM departure_schedules ORDER BY dayOfWeek ASC, session ASC")
+  suspend fun getAllOnce(): List<DepartureScheduleEntity>
+
+  @Query("SELECT * FROM departure_schedules WHERE dayOfWeek = :dayOfWeek AND session = :session LIMIT 1")
+  suspend fun getForDayAndSession(dayOfWeek: Int, session: String): DepartureScheduleEntity?
+
+  @Query("SELECT * FROM departure_schedules WHERE syncState != 'SYNCED'")
+  suspend fun getPendingSync(): List<DepartureScheduleEntity>
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertAllIgnore(items: List<DepartureScheduleEntity>)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: DepartureScheduleEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(items: List<DepartureScheduleEntity>)
+
+  @Query("UPDATE departure_schedules SET remoteId = :remoteId, syncState = :syncState WHERE id = :id")
+  suspend fun markSyncResult(id: String, remoteId: String?, syncState: String)
+}
+
+@Dao
+interface DepartureRecordDao {
+  @Query("SELECT * FROM departure_records ORDER BY date DESC, session ASC, actualTime DESC")
+  fun observeAll(): Flow<List<DepartureRecordEntity>>
+
+  @Query("SELECT * FROM departure_records ORDER BY date DESC, session ASC, actualTime DESC")
+  suspend fun getAllOnce(): List<DepartureRecordEntity>
+
+  @Query("SELECT * FROM departure_records WHERE syncState != 'SYNCED' ORDER BY updatedAt ASC")
+  suspend fun getPendingSync(): List<DepartureRecordEntity>
+
+  @Query("SELECT * FROM departure_records WHERE clientRecordId = :clientRecordId LIMIT 1")
+  suspend fun getByClientId(clientRecordId: String): DepartureRecordEntity?
+
+  @Query("SELECT * FROM departure_records WHERE id = :id LIMIT 1")
+  suspend fun getById(id: Long): DepartureRecordEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(record: DepartureRecordEntity): Long
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(records: List<DepartureRecordEntity>)
+
+  @Query(
+    "UPDATE departure_records SET remoteId = :remoteId, syncState = :syncState, " +
+      "serverSyncedAt = CASE WHEN :serverSyncedAt > 0 THEN :serverSyncedAt ELSE serverSyncedAt END, " +
+      "lateMinutes = CASE WHEN :lateMinutes >= 0 THEN :lateMinutes ELSE lateMinutes END, " +
+      "recordedById = CASE WHEN :recordedById != '' THEN :recordedById ELSE recordedById END, " +
+      "recordedByName = CASE WHEN :recordedByName != '' THEN :recordedByName ELSE recordedByName END " +
+      "WHERE id = :id"
+  )
+  suspend fun markSyncResult(
+    id: Long,
+    remoteId: String?,
+    syncState: String,
+    serverSyncedAt: Long,
+    lateMinutes: Int,
+    recordedById: String,
+    recordedByName: String,
+  )
+
+  @Query("UPDATE departure_records SET isFinalized = 1, finalizedAt = :finalizedAt, updatedAt = :updatedAt, syncState = 'PENDING' WHERE id = :id")
+  suspend fun finalizeById(id: Long, finalizedAt: Long, updatedAt: Long)
+
+  @Query("DELETE FROM departure_records WHERE id = :id AND isFinalized = 0")
+  suspend fun deleteUnfinalizedById(id: Long)
+}
+
+@Dao
+interface DisruptionRecordDao {
+  @Query("SELECT * FROM disruption_records ORDER BY date DESC, shift ASC, period ASC, recordedAtLocal DESC")
+  fun observeAll(): Flow<List<DisruptionRecordEntity>>
+
+  @Query("SELECT * FROM disruption_records ORDER BY date DESC, shift ASC, period ASC, recordedAtLocal DESC")
+  suspend fun getAllOnce(): List<DisruptionRecordEntity>
+
+  @Query("SELECT * FROM disruption_records WHERE syncState != 'SYNCED' ORDER BY updatedAt ASC")
+  suspend fun getPendingSync(): List<DisruptionRecordEntity>
+
+  @Query("SELECT * FROM disruption_records WHERE clientRecordId = :clientRecordId LIMIT 1")
+  suspend fun getByClientId(clientRecordId: String): DisruptionRecordEntity?
+
+  @Query("SELECT * FROM disruption_records WHERE id = :id LIMIT 1")
+  suspend fun getById(id: Long): DisruptionRecordEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(record: DisruptionRecordEntity): Long
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(records: List<DisruptionRecordEntity>)
+
+  @Query(
+    "UPDATE disruption_records SET remoteId = :remoteId, syncState = :syncState, " +
+      "serverSyncedAt = CASE WHEN :serverSyncedAt > 0 THEN :serverSyncedAt ELSE serverSyncedAt END, " +
+      "recordedById = CASE WHEN :recordedById != '' THEN :recordedById ELSE recordedById END, " +
+      "recordedByName = CASE WHEN :recordedByName != '' THEN :recordedByName ELSE recordedByName END " +
+      "WHERE id = :id"
+  )
+  suspend fun markSyncResult(
+    id: Long,
+    remoteId: String?,
+    syncState: String,
+    serverSyncedAt: Long,
+    recordedById: String,
+    recordedByName: String,
+  )
+
+  @Query("UPDATE disruption_records SET isFinalized = 1, finalizedAt = :finalizedAt, updatedAt = :updatedAt, syncState = 'PENDING' WHERE id = :id")
+  suspend fun finalizeById(id: Long, finalizedAt: Long, updatedAt: Long)
+
+  @Query("DELETE FROM disruption_records WHERE id = :id AND isFinalized = 0")
+  suspend fun deleteUnfinalizedById(id: Long)
+}
+
 

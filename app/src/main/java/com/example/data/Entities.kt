@@ -65,6 +65,12 @@ data class AttendanceEntity(
   val recordedById: String = "",
   val recordedByName: String = "",
   val syncState: String = SyncStates.PENDING,
+  val isFinalized: Boolean = false,
+  val finalizedAt: Long = 0L,
+  val finalizedById: String = "",
+  val finalizedByName: String = "",
+  val recordedAtLocal: Long = 0L,
+  val serverSyncedAt: Long = 0L,
 )
 
 @Entity(tableName = "session_dates")
@@ -198,5 +204,96 @@ data class CachedServerAuditEntity(
   val previousStatus: String = "",
   val newStatus: String = "",
   val detail: String = "",
+  val recordType: String = "",
+  val recordedValues: String = "",
+  val syncedFromOffline: Boolean = false,
 )
 
+@Entity(
+  tableName = "departure_schedules",
+  indices = [Index(value = ["dayOfWeek", "session"], unique = true)],
+)
+data class DepartureScheduleEntity(
+  @PrimaryKey val id: String,
+  val dayOfWeek: Int, // 1=Monday .. 7=Sunday
+  val session: String, // "MORNING" or "EVENING"
+  val scheduledTime: String, // "HH:mm"
+  val updatedAt: Long = System.currentTimeMillis(),
+  val updatedByName: String = "",
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+)
+
+@Entity(
+  tableName = "departure_records",
+  foreignKeys = [
+    ForeignKey(
+      entity = StudentEntity::class,
+      parentColumns = ["id"],
+      childColumns = ["studentId"],
+      onDelete = ForeignKey.CASCADE,
+    )
+  ],
+  indices = [
+    Index(value = ["clientRecordId"], unique = true),
+    Index(value = ["studentId"]),
+    Index(value = ["date", "session"]),
+  ],
+)
+data class DepartureRecordEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val clientRecordId: String,
+  val studentId: Long,
+  val date: String,
+  val session: String, // "MORNING" or "EVENING"
+  val scheduledTime: String, // "HH:mm" snapshot at recording time
+  val actualTime: String, // "HH:mm"
+  val lateMinutes: Int = 0,
+  val reason: String = "",
+  val notes: String = "",
+  val recordedById: String = "",
+  val recordedByName: String = "",
+  val recordedAtLocal: Long = System.currentTimeMillis(),
+  val serverSyncedAt: Long = 0L,
+  val isFinalized: Boolean = false,
+  val finalizedAt: Long = 0L,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+  tableName = "disruption_records",
+  foreignKeys = [
+    ForeignKey(
+      entity = StudentEntity::class,
+      parentColumns = ["id"],
+      childColumns = ["studentId"],
+      onDelete = ForeignKey.CASCADE,
+    )
+  ],
+  indices = [
+    Index(value = ["clientRecordId"], unique = true),
+    Index(value = ["studentId"]),
+    Index(value = ["date", "shift", "period"]),
+  ],
+)
+data class DisruptionRecordEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val clientRecordId: String,
+  val studentId: Long,
+  val date: String,
+  val shift: Int = 1,
+  val period: Int = 1,
+  val reason: String = "",
+  val notes: String = "",
+  val recordedById: String = "",
+  val recordedByName: String = "",
+  val recordedAtLocal: Long = System.currentTimeMillis(),
+  val serverSyncedAt: Long = 0L,
+  val isFinalized: Boolean = false,
+  val finalizedAt: Long = 0L,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+  val updatedAt: Long = System.currentTimeMillis(),
+)

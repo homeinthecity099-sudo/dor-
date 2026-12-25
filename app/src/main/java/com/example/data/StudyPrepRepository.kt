@@ -11,6 +11,8 @@ import androidx.core.content.FileProvider
 import androidx.room.withTransaction
 import com.example.domain.AttendanceStatus
 import com.example.domain.DateUtils
+import com.example.domain.DepartureScheduleCalculator
+import com.example.domain.DepartureSession
 import com.example.domain.ImportCandidate
 import com.example.domain.UndoSnapshot
 import com.example.io.BackupJsonCodec
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 class StudyPrepRepository(
   private val context: Context,
@@ -37,6 +40,9 @@ class StudyPrepRepository(
   private val auditLogDao = database.auditLogDao()
   private val pendingDeletionDao = database.pendingDeletionDao()
   private val cachedServerAuditDao = database.cachedServerAuditDao()
+  private val departureScheduleDao = database.departureScheduleDao()
+  private val departureRecordDao = database.departureRecordDao()
+  private val disruptionRecordDao = database.disruptionRecordDao()
 
   val students: Flow<List<StudentEntity>> = studentDao.observeAll()
   val attendance: Flow<List<AttendanceEntity>> = attendanceDao.observeAll()
@@ -49,6 +55,9 @@ class StudyPrepRepository(
   val cachedAssignments: Flow<List<CachedAssignmentEntity>> = database.cachedAssignmentDao().observeAll()
   val pendingDeletionsCount: Flow<Int> = pendingDeletionDao.observeCount()
   val serverAuditLogs: Flow<List<CachedServerAuditEntity>> = cachedServerAuditDao.observeRecent()
+  val departureSchedules: Flow<List<DepartureScheduleEntity>> = departureScheduleDao.observeAll()
+  val departureRecords: Flow<List<DepartureRecordEntity>> = departureRecordDao.observeAll()
+  val disruptionRecords: Flow<List<DisruptionRecordEntity>> = disruptionRecordDao.observeAll()
 
   private val backupDir: File = File(context.applicationContext.filesDir, "backups").apply { mkdirs() }
 
@@ -73,6 +82,8 @@ class StudyPrepRepository(
         _health.update { it.copy(lastSavedAt = existing.lastSavedAt, dbSizeBytes = getDatabaseSizeBytes()) }
       }
       sessionDateDao.insertIgnore(SessionDateEntity(date = DateUtils.today()))
+      // Seed default Mon–Sun morning/evening departure schedules ONLY where missing
+      departureScheduleDao.insertAllIgnore(DepartureScheduleCalculator.defaultSchedules())
       checkAndRunDailyBackup()
     }
   }
@@ -138,6 +149,10 @@ class StudyPrepRepository(
   ): Result<Unit> {
     return runWriteTransaction {
       val previous = attendanceDao.getRecord(student.id, date, shift, period)
+      if (previous?.isFinalized == true) {
+        error("This attendance record is finalized and cannot be edited or deleted.")
+      }
+      val now = System.currentTimeMillis()
       pushUndo(
         UndoSnapshot(
           description = "${student.fullName} • Соати $period",
@@ -158,7 +173,7 @@ class StudyPrepRepository(
               date = date,
               shift = shift,
               period = period,
-              clientUpdatedAt = System.currentTimeMillis(),
+              clientUpdatedAt = now,
               reason = reason.trim().ifBlank { "Cleared by user" },
             )
           )
@@ -177,11 +192,17 @@ class StudyPrepRepository(
             lateMinutes = if (status == AttendanceStatus.LATE) lateMinutes.coerceAtLeast(0) else 0,
             reason = reason.trim(),
             notes = notes.trim(),
-            updatedAt = System.currentTimeMillis(),
+            updatedAt = now,
             remoteId = previous?.remoteId,
             recordedById = recordedById.ifBlank { previous?.recordedById.orEmpty() },
             recordedByName = recordedByName.ifBlank { previous?.recordedByName.orEmpty() },
             syncState = SyncStates.PENDING,
+            isFinalized = false,
+            finalizedAt = 0L,
+            finalizedById = "",
+            finalizedByName = "",
+            recordedAtLocal = previous?.recordedAtLocal?.takeIf { it > 0L } ?: now,
+            serverSyncedAt = previous?.serverSyncedAt ?: 0L,
           )
         )
       }
@@ -199,6 +220,45 @@ class StudyPrepRepository(
             if (status == AttendanceStatus.LATE && lateMinutes > 0) append("${lateMinutes}m ")
             if (reason.isNotBlank()) append(reason.trim())
           }.trim(),
+        )
+      )
+    }
+  }
+
+  suspend fun finalizeAttendanceCell(
+    student: StudentEntity,
+    date: String,
+    shift: Int,
+    period: Int,
+    actorId: String = "",
+    actorName: String = "",
+  ): Result<Unit> {
+    return runWriteTransaction {
+      val existing = attendanceDao.getRecord(student.id, date, shift, period)
+        ?: error("Save an attendance status before finalizing.")
+      if (existing.isFinalized) return@runWriteTransaction
+      val now = System.currentTimeMillis()
+      attendanceDao.finalizeRecord(
+        studentId = student.id,
+        date = date,
+        shift = shift,
+        period = period,
+        finalizedAt = now,
+        finalizedById = actorId,
+        finalizedByName = actorName,
+        updatedAt = now,
+      )
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = date,
+          shift = shift,
+          period = period,
+          studentId = student.id,
+          studentName = student.fullName,
+          action = "ATTENDANCE_FINALIZED",
+          previousStatus = existing.status,
+          newStatus = existing.status,
+          detail = "Locked permanently by ${actorName.ifBlank { "teacher" }}",
         )
       )
     }
@@ -230,6 +290,8 @@ class StudyPrepRepository(
       for (student in eligible) {
         for (period in 1..3) {
           val prev = existingByKey["${student.id}_$period"]
+          // Never modify finalized records!
+          if (prev?.isFinalized == true) continue
           // Preserve explicitly marked Excused/Sick/Leave; mark Unmarked or overwrite Present/Late/Absent to P
           val prevStatus = AttendanceStatus.fromCode(prev?.status)
           if (prevStatus == AttendanceStatus.EXCUSED || prevStatus == AttendanceStatus.SICK || prevStatus == AttendanceStatus.LEAVE) {
@@ -252,6 +314,8 @@ class StudyPrepRepository(
               recordedById = recordedById.ifBlank { prev?.recordedById.orEmpty() },
               recordedByName = recordedByName.ifBlank { prev?.recordedByName.orEmpty() },
               syncState = SyncStates.PENDING,
+              recordedAtLocal = prev?.recordedAtLocal?.takeIf { it > 0L } ?: now,
+              serverSyncedAt = prev?.serverSyncedAt ?: 0L,
             )
           )
         }
@@ -613,6 +677,9 @@ class StudyPrepRepository(
             focusDate = focusDate,
             startDate = startDate,
             endDate = endDate,
+            departures = departureRecordDao.getAllOnce(),
+            disruptions = disruptionRecordDao.getAllOnce(),
+            schedules = departureScheduleDao.getAllOnce(),
           )
         }
         val uri = FileProvider.getUriForFile(
@@ -729,6 +796,244 @@ class StudyPrepRepository(
       val cleanPath = log.filePath.substringBefore(" (+ ").trim()
       File(cleanPath).takeIf { it.exists() }?.delete()
       backupLogDao.deleteById(log.id)
+    }
+  }
+
+  // --- Departure Schedules (Admin-controlled, Mon–Sun Morning/Evening) ---
+
+  suspend fun saveDepartureSchedule(
+    dayOfWeek: Int,
+    session: DepartureSession,
+    scheduledTime: String,
+    updatedByName: String,
+  ): Result<DepartureScheduleEntity> {
+    val cleanTime = scheduledTime.trim()
+    if (!DepartureScheduleCalculator.isValidTime(cleanTime)) {
+      return Result.failure(IllegalArgumentException("Use 24-hour time format HH:mm (e.g., 07:10)."))
+    }
+    if (dayOfWeek !in 1..7) {
+      return Result.failure(IllegalArgumentException("Day of week must be 1 (Mon) to 7 (Sun)."))
+    }
+    return runWriteTransaction {
+      val existing = departureScheduleDao.getForDayAndSession(dayOfWeek, session.code)
+      val entity = DepartureScheduleEntity(
+        id = DepartureScheduleCalculator.scheduleId(dayOfWeek, session),
+        dayOfWeek = dayOfWeek,
+        session = session.code,
+        scheduledTime = cleanTime,
+        updatedAt = System.currentTimeMillis(),
+        updatedByName = updatedByName,
+        remoteId = existing?.remoteId,
+        syncState = SyncStates.PENDING,
+      )
+      departureScheduleDao.upsert(entity)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = DateUtils.today(),
+          action = "DEPARTURE_SCHEDULE_UPDATED",
+          previousStatus = existing?.scheduledTime.orEmpty(),
+          newStatus = cleanTime,
+          detail = "${DepartureScheduleCalculator.dayName(dayOfWeek)} ${session.code} -> $cleanTime",
+        )
+      )
+      entity
+    }
+  }
+
+  // --- Morning & Evening Dormitory Departure Records (Дермондагон) ---
+
+  suspend fun recordDeparture(
+    student: StudentEntity,
+    date: String,
+    session: DepartureSession,
+    actualTime: String,
+    reason: String = "",
+    notes: String = "",
+    recordedById: String = "",
+    recordedByName: String = "",
+    existingId: Long = 0L,
+    finalizeNow: Boolean = false,
+  ): Result<DepartureRecordEntity> {
+    val cleanActual = actualTime.trim()
+    if (!DateUtils.isValidDate(date)) {
+      return Result.failure(IllegalArgumentException("Invalid date format (YYYY-MM-DD)."))
+    }
+    if (!DepartureScheduleCalculator.isValidTime(cleanActual)) {
+      return Result.failure(IllegalArgumentException("Use 24-hour time format HH:mm (e.g., 07:23)."))
+    }
+    return runWriteTransaction {
+      val existing = if (existingId > 0L) departureRecordDao.getById(existingId) else null
+      if (existing?.isFinalized == true) {
+        error("This departure record is finalized and cannot be edited or deleted.")
+      }
+      // Snapshot scheduled time at initial creation so future schedule edits NEVER alter history!
+      val scheduledSnapshot = existing?.scheduledTime ?: run {
+        val dow = DepartureScheduleCalculator.dayOfWeekFromIsoDate(date)
+        departureScheduleDao.getForDayAndSession(dow, session.code)?.scheduledTime
+          ?: if (session == DepartureSession.MORNING) "07:00" else "21:00"
+      }
+      val lateMins = DepartureScheduleCalculator.computeLateMinutes(scheduledSnapshot, cleanActual)
+      val now = System.currentTimeMillis()
+      val entity = DepartureRecordEntity(
+        id = existing?.id ?: 0L,
+        clientRecordId = existing?.clientRecordId ?: UUID.randomUUID().toString(),
+        studentId = student.id,
+        date = date,
+        session = session.code,
+        scheduledTime = scheduledSnapshot,
+        actualTime = cleanActual,
+        lateMinutes = lateMins,
+        reason = reason.trim(),
+        notes = notes.trim(),
+        recordedById = recordedById.ifBlank { existing?.recordedById.orEmpty() },
+        recordedByName = recordedByName.ifBlank { existing?.recordedByName.orEmpty() },
+        recordedAtLocal = existing?.recordedAtLocal ?: now,
+        serverSyncedAt = existing?.serverSyncedAt ?: 0L,
+        isFinalized = finalizeNow,
+        finalizedAt = if (finalizeNow) now else 0L,
+        remoteId = existing?.remoteId,
+        syncState = SyncStates.PENDING,
+        updatedAt = now,
+      )
+      val insertedId = departureRecordDao.upsert(entity)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = date,
+          studentId = student.id,
+          studentName = student.fullName,
+          action = if (finalizeNow) "DEPARTURE_FINALIZED" else "DEPARTURE_RECORDED",
+          newStatus = "${lateMins}m",
+          detail = "${session.code} sched=$scheduledSnapshot actual=$cleanActual (${lateMins}m) ${reason.trim()}".trim(),
+        )
+      )
+      entity.copy(id = if (entity.id > 0L) entity.id else insertedId)
+    }
+  }
+
+  suspend fun finalizeDepartureRecord(record: DepartureRecordEntity): Result<Unit> {
+    return runWriteTransaction {
+      val current = departureRecordDao.getById(record.id) ?: error("Departure record not found.")
+      if (current.isFinalized) return@runWriteTransaction
+      val now = System.currentTimeMillis()
+      departureRecordDao.finalizeById(current.id, now, now)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = current.date,
+          studentId = current.studentId,
+          action = "DEPARTURE_FINALIZED",
+          detail = "${current.session} actual=${current.actualTime} late=${current.lateMinutes}m",
+        )
+      )
+    }
+  }
+
+  suspend fun deleteDepartureRecord(record: DepartureRecordEntity): Result<Unit> {
+    return runWriteTransaction {
+      val current = departureRecordDao.getById(record.id) ?: return@runWriteTransaction
+      if (current.isFinalized) {
+        error("This departure record is finalized and cannot be deleted.")
+      }
+      departureRecordDao.deleteUnfinalizedById(current.id)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = current.date,
+          studentId = current.studentId,
+          action = "DEPARTURE_DELETED",
+          detail = "${current.session} actual=${current.actualTime}",
+        )
+      )
+    }
+  }
+
+  // --- Study Preparation Disruptions: X (Халал расондан) ---
+  // Strictly separate from attendance status; a present student CAN receive X!
+
+  suspend fun recordDisruption(
+    student: StudentEntity,
+    date: String,
+    shift: Int,
+    period: Int,
+    reason: String = "",
+    notes: String = "",
+    recordedById: String = "",
+    recordedByName: String = "",
+    finalizeNow: Boolean = false,
+  ): Result<DisruptionRecordEntity> {
+    if (!DateUtils.isValidDate(date)) {
+      return Result.failure(IllegalArgumentException("Invalid date format (YYYY-MM-DD)."))
+    }
+    return runWriteTransaction {
+      val now = System.currentTimeMillis()
+      val entity = DisruptionRecordEntity(
+        clientRecordId = UUID.randomUUID().toString(),
+        studentId = student.id,
+        date = date,
+        shift = shift.coerceIn(1, 2),
+        period = period.coerceIn(1, 3),
+        reason = reason.trim(),
+        notes = notes.trim(),
+        recordedById = recordedById,
+        recordedByName = recordedByName,
+        recordedAtLocal = now,
+        isFinalized = finalizeNow,
+        finalizedAt = if (finalizeNow) now else 0L,
+        syncState = SyncStates.PENDING,
+        updatedAt = now,
+      )
+      val id = disruptionRecordDao.upsert(entity)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = date,
+          shift = shift,
+          period = period,
+          studentId = student.id,
+          studentName = student.fullName,
+          action = if (finalizeNow) "DISRUPTION_FINALIZED" else "DISRUPTION_RECORDED",
+          newStatus = "X",
+          detail = reason.trim().ifBlank { "Study prep disruption (Халал расондан)" },
+        )
+      )
+      entity.copy(id = id)
+    }
+  }
+
+  suspend fun finalizeDisruptionRecord(record: DisruptionRecordEntity): Result<Unit> {
+    return runWriteTransaction {
+      val current = disruptionRecordDao.getById(record.id) ?: error("Disruption record not found.")
+      if (current.isFinalized) return@runWriteTransaction
+      val now = System.currentTimeMillis()
+      disruptionRecordDao.finalizeById(current.id, now, now)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = current.date,
+          shift = current.shift,
+          period = current.period,
+          studentId = current.studentId,
+          action = "DISRUPTION_FINALIZED",
+          newStatus = "X",
+          detail = current.reason.ifBlank { "Disruption finalized" },
+        )
+      )
+    }
+  }
+
+  suspend fun deleteDisruptionRecord(record: DisruptionRecordEntity): Result<Unit> {
+    return runWriteTransaction {
+      val current = disruptionRecordDao.getById(record.id) ?: return@runWriteTransaction
+      if (current.isFinalized) {
+        error("This disruption record is finalized and cannot be deleted.")
+      }
+      disruptionRecordDao.deleteUnfinalizedById(current.id)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = current.date,
+          shift = current.shift,
+          period = current.period,
+          studentId = current.studentId,
+          action = "DISRUPTION_DELETED",
+          previousStatus = "X",
+        )
+      )
     }
   }
 }

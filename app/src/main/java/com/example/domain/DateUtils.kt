@@ -94,6 +94,16 @@ object DateUtils {
     return "$year-12-31"
   }
 
+  fun rangeFor(range: ReportRange, anchorDate: String): Pair<String, String> = when (range) {
+    ReportRange.DAILY -> anchorDate to anchorDate
+    ReportRange.WEEKLY -> {
+      val s = startOfWeek(anchorDate)
+      s to addDays(s, 6)
+    }
+    ReportRange.MONTHLY -> startOfMonth(anchorDate) to endOfMonth(anchorDate)
+    ReportRange.YEARLY -> startOfYear(anchorDate) to endOfYear(anchorDate)
+  }
+
   fun daysInMonth(year: Int, monthZeroBased: Int): List<String> {
     val cal = Calendar.getInstance()
     cal.set(year, monthZeroBased, 1)

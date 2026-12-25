@@ -30,8 +30,10 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +70,7 @@ import com.example.domain.AttendanceCalculator
 import com.example.domain.AttendanceKey
 import com.example.domain.AttendanceStatus
 import com.example.domain.DateUtils
+import com.example.domain.InstantSearch
 import com.example.domain.StringsI18n
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.AttendanceCellEditorDialog
@@ -88,6 +91,8 @@ fun DailySheetScreen(
   onOpenAddStudent: () -> Unit,
   onOpenImportExcel: () -> Unit,
   onMessage: (String) -> Unit,
+  onFinalizeCell: ((StudentEntity, Int) -> Unit)? = null,
+  onRecordDisruption: ((StudentEntity, Int, String) -> Unit)? = null,
 ) {
   val strings = state.strings
   val clipboard = LocalClipboardManager.current
@@ -100,6 +105,7 @@ fun DailySheetScreen(
   var showCalendar by remember { mutableStateOf(false) }
   var showNewDateDialog by remember { mutableStateOf(false) }
   var editingTarget by remember { mutableStateOf<Pair<StudentEntity, Int>?>(null) }
+  var disruptionTarget by remember { mutableStateOf<StudentEntity?>(null) }
 
   val stats = remember(state.selectedDate, state.selectedShift, state.students, state.attendance, state.settings) {
     AttendanceCalculator.calculateDashboardStats(
@@ -117,13 +123,8 @@ fun DailySheetScreen(
   }
 
   val filteredStudents = remember(state.students, state.attendanceMap, state.selectedDate, state.selectedShift, searchQuery, filterStatus, filterClass, filterRoom, filterGroup) {
-    val q = searchQuery.trim().lowercase()
     state.activeStudents.filter { st ->
-      val matchQ = q.isEmpty() ||
-        st.fullName.lowercase().contains(q) ||
-        st.studentCode.lowercase().contains(q) ||
-        st.room.lowercase().contains(q) ||
-        st.gradeClass.lowercase().contains(q)
+      val matchQ = InstantSearch.matchesStudent(st, searchQuery)
       val matchClass = filterClass == null || st.gradeClass == filterClass
       val matchRoom = filterRoom == null || st.room == filterRoom
       val matchGroup = filterGroup == null || st.groupName == filterGroup
@@ -371,19 +372,31 @@ fun DailySheetScreen(
         val records = (1..3).map { p ->
           state.attendanceMap[AttendanceKey(student.id, state.selectedDate, state.selectedShift, p)]
         }
+        val dayDisruptions = state.disruptionRecords.count {
+          it.studentId == student.id && it.date == state.selectedDate && it.shift == state.selectedShift
+        }
+        val totalDisruptions = state.disruptionRecords.count { it.studentId == student.id }
         StudentAttendanceRowCard(
           student = student,
           records = records,
           standing = summary?.standing,
           strings = strings,
+          dayDisruptionCount = dayDisruptions,
+          totalDisruptionCount = totalDisruptions,
           onQuickToggle = { period ->
-            val current = AttendanceStatus.fromCode(records[period - 1]?.status)
-            val next = current.nextQuickCycle()
-            onSaveCell(student, period, next, if (next == AttendanceStatus.LATE) 5 else 0, records[period - 1]?.reason.orEmpty(), records[period - 1]?.notes.orEmpty())
+            val existing = records[period - 1]
+            if (existing?.isFinalized == true) {
+              onMessage("This attendance cell is finalized and locked.")
+            } else {
+              val current = AttendanceStatus.fromCode(existing?.status)
+              val next = current.nextQuickCycle()
+              onSaveCell(student, period, next, if (next == AttendanceStatus.LATE) 5 else 0, existing?.reason.orEmpty(), existing?.notes.orEmpty())
+            }
           },
           onOpenEditor = { period ->
             editingTarget = student to period
           },
+          onQuickDisruption = if (onRecordDisruption != null) { { disruptionTarget = student } } else null,
         )
       }
     }
@@ -414,6 +427,9 @@ fun DailySheetScreen(
 
   editingTarget?.let { (student, period) ->
     val existing = state.attendanceMap[AttendanceKey(student.id, state.selectedDate, state.selectedShift, period)]
+    val cellDisCount = state.disruptionRecords.count {
+      it.studentId == student.id && it.date == state.selectedDate && it.shift == state.selectedShift && it.period == period
+    }
     AttendanceCellEditorDialog(
       student = student,
       date = state.selectedDate,
@@ -421,12 +437,40 @@ fun DailySheetScreen(
       period = period,
       existing = existing,
       strings = strings,
+      disruptionCountForCell = cellDisCount,
       onDismiss = { editingTarget = null },
       onSave = { st, mins, reason, notes ->
         onSaveCell(student, period, st, mins, reason, notes)
         editingTarget = null
       },
+      onFinalize = if (onFinalizeCell != null) {
+        {
+          onFinalizeCell(student, period)
+          editingTarget = null
+        }
+      } else null,
+      onRecordDisruption = if (onRecordDisruption != null) {
+        { reason ->
+          onRecordDisruption(student, period, reason)
+        }
+      } else null,
     )
+  }
+
+  disruptionTarget?.let { student ->
+    if (onRecordDisruption != null) {
+      QuickDisruptionDialog(
+        student = student,
+        date = state.selectedDate,
+        shift = state.selectedShift,
+        strings = strings,
+        onDismiss = { disruptionTarget = null },
+        onSave = { period, reason ->
+          onRecordDisruption(student, period, reason)
+          disruptionTarget = null
+        },
+      )
+    }
   }
 }
 
@@ -436,8 +480,11 @@ private fun StudentAttendanceRowCard(
   records: List<AttendanceEntity?>,
   standing: com.example.domain.StandingLevel?,
   strings: com.example.domain.UiStrings,
+  dayDisruptionCount: Int = 0,
+  totalDisruptionCount: Int = 0,
   onQuickToggle: (Int) -> Unit,
   onOpenEditor: (Int) -> Unit,
+  onQuickDisruption: (() -> Unit)? = null,
 ) {
   Surface(
     shape = RoundedCornerShape(12.dp),
@@ -471,9 +518,24 @@ private fun StudentAttendanceRowCard(
             overflow = TextOverflow.Ellipsis,
           )
         }
-        if (standing != null) {
-          Spacer(Modifier.width(6.dp))
-          StandingBadge(standing, strings)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (dayDisruptionCount > 0 || totalDisruptionCount > 0) {
+            Surface(
+              shape = RoundedCornerShape(6.dp),
+              color = MaterialTheme.colorScheme.errorContainer,
+            ) {
+              Text(
+                if (dayDisruptionCount > 0) "X:$dayDisruptionCount (${totalDisruptionCount})" else "X:$totalDisruptionCount",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+              )
+            }
+          }
+          if (standing != null) {
+            StandingBadge(standing, strings)
+          }
         }
       }
 
@@ -505,7 +567,12 @@ private fun StudentAttendanceRowCard(
               horizontalAlignment = Alignment.CenterHorizontally,
               verticalArrangement = Arrangement.Center,
             ) {
-              Text(label, style = MaterialTheme.typography.labelSmall, color = palette.fg.copy(alpha = 0.85f), maxLines = 1)
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(label, style = MaterialTheme.typography.labelSmall, color = palette.fg.copy(alpha = 0.85f), maxLines = 1)
+                if (rec?.isFinalized == true) {
+                  Icon(Icons.Default.Lock, contentDescription = "Finalized", tint = palette.fg, modifier = Modifier.size(11.dp))
+                }
+              }
               Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -541,7 +608,8 @@ private fun StudentAttendanceRowCard(
         listOf(1, 2, 3).forEach { p ->
           val rec = records[p - 1]
           val st = AttendanceStatus.fromCode(rec?.status)
-          val nextLabel = if (st == AttendanceStatus.UNMARKED) "P" else st.nextQuickCycle().code.ifEmpty { "—" }
+          val locked = rec?.isFinalized == true
+          val nextLabel = if (locked) "🔒" else if (st == AttendanceStatus.UNMARKED) "P" else st.nextQuickCycle().code.ifEmpty { "—" }
           Box(
             modifier = Modifier
               .weight(1f)
@@ -549,7 +617,7 @@ private fun StudentAttendanceRowCard(
               .clip(RoundedCornerShape(8.dp))
               .background(MaterialTheme.colorScheme.surfaceVariant)
               .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
-              .clickable { onQuickToggle(p) }
+              .clickable(enabled = !locked) { onQuickToggle(p) }
               .padding(horizontal = 4.dp),
             contentAlignment = Alignment.Center,
           ) {
@@ -561,9 +629,93 @@ private fun StudentAttendanceRowCard(
             )
           }
         }
+        if (onQuickDisruption != null) {
+          Box(
+            modifier = Modifier
+              .width(52.dp)
+              .height(48.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(MaterialTheme.colorScheme.errorContainer)
+              .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+              .clickable { onQuickDisruption() }
+              .testTag("disruption_btn_${student.id}"),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text(
+              "X",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.ExtraBold,
+              color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+          }
+        }
       }
     }
   }
+}
+
+@Composable
+private fun QuickDisruptionDialog(
+  student: StudentEntity,
+  date: String,
+  shift: Int,
+  strings: com.example.domain.UiStrings,
+  onDismiss: () -> Unit,
+  onSave: (period: Int, reason: String) -> Unit,
+) {
+  var period by remember { mutableStateOf(1) }
+  var reason by remember { mutableStateOf("") }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+        Column {
+          Text(strings.disruptionTitle, style = MaterialTheme.typography.titleMedium)
+          Text("${student.fullName} • $date • Shift $shift", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+      }
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+          "Records a separate study-prep disruption incident without changing attendance status.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          listOf(1, 2, 3).forEach { p ->
+            FilterChip(
+              selected = period == p,
+              onClick = { period = p },
+              label = { Text("Соати $p") },
+              modifier = Modifier.weight(1f),
+            )
+          }
+        }
+        OutlinedTextField(
+          value = reason,
+          onValueChange = { reason = it },
+          label = { Text("Reason (optional)") },
+          placeholder = { Text("Talking, phone, leaving seat...") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("disruption_reason_input"),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSave(period, reason.trim()) },
+        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        modifier = Modifier.testTag("disruption_save_button"),
+      ) {
+        Text("Record X")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text(strings.cancel) }
+    },
+  )
 }
 
 @Composable

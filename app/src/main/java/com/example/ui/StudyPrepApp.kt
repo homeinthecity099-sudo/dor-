@@ -28,11 +28,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlaylistAddCheck
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material.icons.filled.TableChart
@@ -76,16 +78,19 @@ import com.example.ui.components.ImportPreviewDialog
 import com.example.ui.components.SaveStatusPill
 import com.example.ui.components.SyncStatusPill
 import com.example.ui.components.UpdateDialog
+import com.example.io.PdfReportRequest
 import com.example.ui.screens.AdminOverviewScreen
 import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.BackupCenterScreen
 import com.example.ui.screens.DailySheetScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ExcelMatrixScreen
+import com.example.ui.screens.LateDeparturesScreen
 import com.example.ui.screens.ReportsScreen
 import com.example.ui.screens.ResetPasswordScreen
 import com.example.ui.screens.SeparatedListsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StatisticsScreen
 import com.example.ui.screens.StudentsScreen
 import com.example.ui.theme.StudyPrepTheme
 
@@ -112,6 +117,7 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
   var showAuthDialog by remember { mutableStateOf(false) }
   var pendingExcelRange by remember { mutableStateOf<Pair<String, String>?>(null) }
   var pendingCsvExport by remember { mutableStateOf<PendingCsvExport?>(null) }
+  var pendingPdfRequest by remember { mutableStateOf<PdfReportRequest?>(null) }
 
   LaunchedEffect(Unit) {
     viewModel.messages.collect { msg ->
@@ -196,9 +202,24 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
     viewModel.retryInstallAfterUnknownSourcesSettings()
   }
 
+  val exportPdfLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.CreateDocument("application/pdf")
+  ) { uri: Uri? ->
+    val req = pendingPdfRequest
+    if (uri != null && req != null) {
+      viewModel.exportPdfToUri(context, uri, req)
+    }
+    pendingPdfRequest = null
+  }
+
   fun launchExcelExport(start: String, end: String) {
     pendingExcelRange = start to end
     exportExcelLauncher.launch("StudyPrep_${start}_to_$end.xlsx")
+  }
+
+  fun launchPdfExport(request: PdfReportRequest) {
+    pendingPdfRequest = request
+    exportPdfLauncher.launch("StudyPrep_${request.scope.name.lowercase()}_${request.startDate}_to_${request.endDate}.pdf")
   }
 
   fun launchSpreadsheetImport() {
@@ -230,17 +251,19 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
       allNavItems[0], // Dashboard
       allNavItems[2], // Daily Sheet
       allNavItems[3], // Matrix
-      allNavItems[5], // Students
+      allNavItems[7], // Students
     )
   }
   val compactMoreItems = remember(allNavItems) {
     listOf(
       allNavItems[1], // Admin Overview
       allNavItems[4], // Separated Lists
-      allNavItems[6], // Admin Panel
-      allNavItems[7], // Reports
-      allNavItems[8], // Backup Center
-      allNavItems[9], // Settings
+      allNavItems[5], // Late Departures (Дермондагон)
+      allNavItems[6], // Statistics
+      allNavItems[8], // Admin Panel
+      allNavItems[9], // Reports
+      allNavItems[10], // Backup Center
+      allNavItems[11], // Settings
     )
   }
 
@@ -365,6 +388,7 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onUpdateTeacherRole = viewModel::updateTeacherRole,
                 onCreateAssignment = viewModel::createAssignment,
                 onDeleteAssignment = viewModel::deleteAssignment,
+                onSaveDepartureSchedule = viewModel::saveDepartureSchedule,
               )
               AppDestination.DAILY_SHEET -> DailySheetScreen(
                 state = state,
@@ -379,6 +403,10 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onOpenAddStudent = { showQuickAddStudent = true },
                 onOpenImportExcel = ::launchSpreadsheetImport,
                 onMessage = viewModel::showMessage,
+                onFinalizeCell = viewModel::finalizeAttendanceCell,
+                onRecordDisruption = { student, period, reason ->
+                  viewModel.recordDisruption(student, period, reason)
+                },
               )
               AppDestination.EXCEL_MATRIX -> ExcelMatrixScreen(
                 state = state,
@@ -394,6 +422,14 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 },
                 onMessage = viewModel::showMessage,
               )
+              AppDestination.LATE_DEPARTURES -> LateDeparturesScreen(
+                state = state,
+                onSelectDate = viewModel::selectDate,
+                onRecordDeparture = viewModel::recordDeparture,
+                onFinalizeRecord = viewModel::finalizeDepartureRecord,
+                onDeleteRecord = viewModel::deleteDepartureRecord,
+              )
+              AppDestination.STATISTICS -> StatisticsScreen(state = state)
               AppDestination.STUDENTS -> StudentsScreen(
                 state = state,
                 onAddStudent = viewModel::addStudent,
@@ -406,6 +442,8 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
               AppDestination.REPORTS -> ReportsScreen(
                 state = state,
                 onExportExcel = ::launchExcelExport,
+                onExportPdf = ::launchPdfExport,
+                onSharePdf = { req -> viewModel.sharePdfReport(context, req) },
               )
               AppDestination.BACKUP_CENTER -> BackupCenterScreen(
                 state = state,
@@ -448,7 +486,12 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
 
       if (showMoreSheet) {
         ModalBottomSheet(onDismissRequest = { showMoreSheet = false }) {
-          Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 16.dp)) {
+          Column(
+            modifier = Modifier
+              .verticalScroll(rememberScrollState())
+              .windowInsetsPadding(WindowInsets.navigationBars)
+              .padding(bottom = 16.dp),
+          ) {
             Text(
               strings.appTitle,
               style = MaterialTheme.typography.titleMedium,
@@ -551,6 +594,8 @@ private fun buildAllNavItems(strings: UiStrings): List<NavItem> = listOf(
   NavItem(AppDestination.DAILY_SHEET, strings.navDaily, Icons.Default.PlaylistAddCheck),
   NavItem(AppDestination.EXCEL_MATRIX, strings.navMatrix, Icons.Default.TableChart),
   NavItem(AppDestination.SEPARATED_LISTS, strings.navLists, Icons.Default.FormatListBulleted),
+  NavItem(AppDestination.LATE_DEPARTURES, strings.navLateDepartures, Icons.Default.Schedule),
+  NavItem(AppDestination.STATISTICS, strings.navStatistics, Icons.Default.BarChart),
   NavItem(AppDestination.STUDENTS, strings.navStudents, Icons.Default.Groups),
   NavItem(AppDestination.ADMIN_PANEL, "Admin Panel", Icons.Default.AdminPanelSettings),
   NavItem(AppDestination.REPORTS, strings.navReports, Icons.Default.Assessment),
@@ -564,6 +609,8 @@ private fun labelForDestination(dest: AppDestination, strings: UiStrings): Strin
   AppDestination.DAILY_SHEET -> strings.navDaily
   AppDestination.EXCEL_MATRIX -> strings.navMatrix
   AppDestination.SEPARATED_LISTS -> strings.navLists
+  AppDestination.LATE_DEPARTURES -> strings.lateDeparturesTitle
+  AppDestination.STATISTICS -> strings.navStatistics
   AppDestination.STUDENTS -> strings.navStudents
   AppDestination.ADMIN_PANEL -> "Admin Panel"
   AppDestination.REPORTS -> strings.navReports

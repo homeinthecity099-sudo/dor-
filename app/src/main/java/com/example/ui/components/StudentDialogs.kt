@@ -143,13 +143,18 @@ fun AttendanceCellEditorDialog(
   period: Int,
   existing: AttendanceEntity?,
   strings: UiStrings,
+  disruptionCountForCell: Int = 0,
   onDismiss: () -> Unit,
   onSave: (status: AttendanceStatus, lateMinutes: Int, reason: String, notes: String) -> Unit,
+  onFinalize: (() -> Unit)? = null,
+  onRecordDisruption: ((reason: String) -> Unit)? = null,
 ) {
+  val isFinalized = existing?.isFinalized == true
   var status by remember(existing) { mutableStateOf(AttendanceStatus.fromCode(existing?.status)) }
   var lateMinutesText by remember(existing) { mutableStateOf(if ((existing?.lateMinutes ?: 0) > 0) existing!!.lateMinutes.toString() else "") }
   var reason by remember(existing) { mutableStateOf(existing?.reason.orEmpty()) }
   var notes by remember(existing) { mutableStateOf(existing?.notes.orEmpty()) }
+  var showFinalizeConfirm by remember { mutableStateOf(false) }
 
   val periodLabel = when (period) {
     1 -> strings.period1
@@ -163,7 +168,7 @@ fun AttendanceCellEditorDialog(
       Column {
         Text(student.fullName, style = MaterialTheme.typography.titleMedium)
         Text(
-          "$date • Shift $shift • $periodLabel",
+          "$date • Shift $shift • $periodLabel" + if (disruptionCountForCell > 0) " • X:$disruptionCountForCell" else "",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -171,6 +176,20 @@ fun AttendanceCellEditorDialog(
     },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (isFinalized) {
+          Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              "Finalized & locked — attendance status cannot be edited or deleted.",
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.padding(10.dp),
+            )
+          }
+        }
         val statuses = listOf(
           AttendanceStatus.PRESENT,
           AttendanceStatus.LATE,
@@ -186,6 +205,7 @@ fun AttendanceCellEditorDialog(
               val palette = paletteForStatus(st)
               FilterChip(
                 selected = selected,
+                enabled = !isFinalized,
                 onClick = { status = st },
                 label = { Text("${st.code} — ${StringsI18n.statusLabel(st, strings)}", maxLines = 1) },
                 modifier = Modifier.weight(1f),
@@ -201,6 +221,7 @@ fun AttendanceCellEditorDialog(
         if (status == AttendanceStatus.LATE) {
           OutlinedTextField(
             value = lateMinutesText,
+            enabled = !isFinalized,
             onValueChange = { txt -> lateMinutesText = txt.filter { it.isDigit() }.take(3) },
             label = { Text(strings.lateMinutes) },
             placeholder = { Text("10") },
@@ -212,6 +233,7 @@ fun AttendanceCellEditorDialog(
 
         OutlinedTextField(
           value = reason,
+          enabled = !isFinalized,
           onValueChange = { reason = it },
           label = { Text(strings.reason) },
           singleLine = true,
@@ -219,37 +241,84 @@ fun AttendanceCellEditorDialog(
         )
         OutlinedTextField(
           value = notes,
+          enabled = !isFinalized,
           onValueChange = { notes = it },
           label = { Text(strings.notes) },
           maxLines = 2,
           modifier = Modifier.fillMaxWidth(),
         )
+
+        if (onRecordDisruption != null) {
+          OutlinedButton(
+            onClick = { onRecordDisruption(reason) },
+            modifier = Modifier.fillMaxWidth().testTag("cell_record_disruption_button"),
+          ) {
+            Text(
+              "X — ${strings.disruptionTitle}" + if (disruptionCountForCell > 0) " ($disruptionCountForCell)" else "",
+              color = MaterialTheme.colorScheme.error,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
+
+        if (!isFinalized && existing != null && onFinalize != null) {
+          TextButton(
+            onClick = { showFinalizeConfirm = true },
+            modifier = Modifier.fillMaxWidth().testTag("cell_finalize_button"),
+          ) {
+            Text("${strings.finalizeLabel} & Lock Record")
+          }
+        }
       }
     },
     confirmButton = {
-      Button(
-        onClick = {
-          onSave(
-            status,
-            lateMinutesText.toIntOrNull() ?: 0,
-            reason,
-            notes,
-          )
-        },
-        modifier = Modifier.testTag("attendance_save_button"),
-      ) {
-        Text(strings.save)
+      if (!isFinalized) {
+        Button(
+          onClick = {
+            onSave(
+              status,
+              lateMinutesText.toIntOrNull() ?: 0,
+              reason,
+              notes,
+            )
+          },
+          modifier = Modifier.testTag("attendance_save_button"),
+        ) {
+          Text(strings.save)
+        }
+      } else {
+        Button(onClick = onDismiss) { Text("Close") }
       }
     },
     dismissButton = {
-      Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { onSave(AttendanceStatus.UNMARKED, 0, "", "") }) {
-          Text(strings.clearMark, color = MaterialTheme.colorScheme.error)
+      if (!isFinalized) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          TextButton(onClick = { onSave(AttendanceStatus.UNMARKED, 0, "", "") }) {
+            Text(strings.clearMark, color = MaterialTheme.colorScheme.error)
+          }
+          TextButton(onClick = onDismiss) { Text(strings.cancel) }
         }
-        TextButton(onClick = onDismiss) { Text(strings.cancel) }
       }
     },
   )
+
+  if (showFinalizeConfirm && onFinalize != null) {
+    AlertDialog(
+      onDismissRequest = { showFinalizeConfirm = false },
+      title = { Text("Finalize Attendance?") },
+      text = {
+        Text("Once finalized, ${student.fullName}'s attendance mark for $date (S$shift • $periodLabel) is permanently locked and cannot be edited or deleted.")
+      },
+      confirmButton = {
+        Button(onClick = { showFinalizeConfirm = false; onFinalize() }) {
+          Text(strings.finalizeLabel)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showFinalizeConfirm = false }) { Text(strings.cancel) }
+      },
+    )
+  }
 }
 
 @Composable

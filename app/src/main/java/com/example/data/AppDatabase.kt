@@ -20,8 +20,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     CachedAssignmentEntity::class,
     PendingDeletionEntity::class,
     CachedServerAuditEntity::class,
+    DepartureScheduleEntity::class,
+    DepartureRecordEntity::class,
+    DisruptionRecordEntity::class,
   ],
-  version = 3,
+  version = 4,
   exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -36,6 +39,9 @@ abstract class AppDatabase : RoomDatabase() {
   abstract fun cachedAssignmentDao(): CachedAssignmentDao
   abstract fun pendingDeletionDao(): PendingDeletionDao
   abstract fun cachedServerAuditDao(): CachedServerAuditDao
+  abstract fun departureScheduleDao(): DepartureScheduleDao
+  abstract fun departureRecordDao(): DepartureRecordDao
+  abstract fun disruptionRecordDao(): DisruptionRecordDao
 
   companion object {
     const val DB_NAME = "study_prep_attendance.db"
@@ -149,6 +155,119 @@ abstract class AppDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Non-destructive migration v3 -> v4 adding departure schedules, morning/evening
+     * departure records, study-prep disruption (X) records, finalized lock columns on
+     * attendance, and enriched audit history fields.
+     */
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE attendance ADD COLUMN isFinalized INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE attendance ADD COLUMN finalizedAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE attendance ADD COLUMN finalizedById TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE attendance ADD COLUMN finalizedByName TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE attendance ADD COLUMN recordedAtLocal INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE attendance ADD COLUMN serverSyncedAt INTEGER NOT NULL DEFAULT 0")
+
+        db.execSQL("ALTER TABLE cached_server_audit ADD COLUMN recordType TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE cached_server_audit ADD COLUMN recordedValues TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE cached_server_audit ADD COLUMN syncedFromOffline INTEGER NOT NULL DEFAULT 0")
+
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `departure_schedules` (
+            `id` TEXT NOT NULL,
+            `dayOfWeek` INTEGER NOT NULL,
+            `session` TEXT NOT NULL,
+            `scheduledTime` TEXT NOT NULL,
+            `updatedAt` INTEGER NOT NULL,
+            `updatedByName` TEXT NOT NULL,
+            `remoteId` TEXT,
+            `syncState` TEXT NOT NULL,
+            PRIMARY KEY(`id`)
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          "CREATE UNIQUE INDEX IF NOT EXISTS `index_departure_schedules_dayOfWeek_session` " +
+            "ON `departure_schedules` (`dayOfWeek`, `session`)"
+        )
+
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `departure_records` (
+            `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            `clientRecordId` TEXT NOT NULL,
+            `studentId` INTEGER NOT NULL,
+            `date` TEXT NOT NULL,
+            `session` TEXT NOT NULL,
+            `scheduledTime` TEXT NOT NULL,
+            `actualTime` TEXT NOT NULL,
+            `lateMinutes` INTEGER NOT NULL,
+            `reason` TEXT NOT NULL,
+            `notes` TEXT NOT NULL,
+            `recordedById` TEXT NOT NULL,
+            `recordedByName` TEXT NOT NULL,
+            `recordedAtLocal` INTEGER NOT NULL,
+            `serverSyncedAt` INTEGER NOT NULL,
+            `isFinalized` INTEGER NOT NULL,
+            `finalizedAt` INTEGER NOT NULL,
+            `remoteId` TEXT,
+            `syncState` TEXT NOT NULL,
+            `updatedAt` INTEGER NOT NULL,
+            FOREIGN KEY(`studentId`) REFERENCES `students`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          "CREATE UNIQUE INDEX IF NOT EXISTS `index_departure_records_clientRecordId` " +
+            "ON `departure_records` (`clientRecordId`)"
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_departure_records_studentId` ON `departure_records` (`studentId`)"
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_departure_records_date_session` ON `departure_records` (`date`, `session`)"
+        )
+
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `disruption_records` (
+            `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            `clientRecordId` TEXT NOT NULL,
+            `studentId` INTEGER NOT NULL,
+            `date` TEXT NOT NULL,
+            `shift` INTEGER NOT NULL,
+            `period` INTEGER NOT NULL,
+            `reason` TEXT NOT NULL,
+            `notes` TEXT NOT NULL,
+            `recordedById` TEXT NOT NULL,
+            `recordedByName` TEXT NOT NULL,
+            `recordedAtLocal` INTEGER NOT NULL,
+            `serverSyncedAt` INTEGER NOT NULL,
+            `isFinalized` INTEGER NOT NULL,
+            `finalizedAt` INTEGER NOT NULL,
+            `remoteId` TEXT,
+            `syncState` TEXT NOT NULL,
+            `updatedAt` INTEGER NOT NULL,
+            FOREIGN KEY(`studentId`) REFERENCES `students`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          "CREATE UNIQUE INDEX IF NOT EXISTS `index_disruption_records_clientRecordId` " +
+            "ON `disruption_records` (`clientRecordId`)"
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_disruption_records_studentId` ON `disruption_records` (`studentId`)"
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_disruption_records_date_shift_period` " +
+            "ON `disruption_records` (`date`, `shift`, `period`)"
+        )
+      }
+    }
+
     @Volatile private var instance: AppDatabase? = null
 
     fun getInstance(context: Context): AppDatabase {
@@ -158,7 +277,7 @@ abstract class AppDatabase : RoomDatabase() {
           AppDatabase::class.java,
           DB_NAME,
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
           // Never allow destructive fallback — existing attendance records must never be wiped!
           .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
           .build()

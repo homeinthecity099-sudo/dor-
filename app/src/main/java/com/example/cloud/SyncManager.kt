@@ -8,6 +8,8 @@ import android.net.NetworkRequest
 import androidx.room.withTransaction
 import com.example.data.AppDatabase
 import com.example.data.AttendanceEntity
+import com.example.data.DepartureRecordEntity
+import com.example.data.DisruptionRecordEntity
 import com.example.data.SessionDateEntity
 import com.example.data.SettingsEntity
 import com.example.data.SyncStates
@@ -40,6 +42,7 @@ class SyncManager(
   private val scope: CoroutineScope,
 ) {
   private val syncMutex = Mutex()
+  private val upgradeClient = SupabaseUpgradeClient(supabase)
   private val connectivityManager =
     context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
@@ -252,6 +255,12 @@ class SyncManager(
                   recordedById = winner.recordedById,
                   recordedByName = winner.recordedByName,
                   syncState = SyncStates.SYNCED,
+                  isFinalized = att.isFinalized || winner.isFinalized,
+                  finalizedAt = maxOf(att.finalizedAt, winner.finalizedAtMillis),
+                  finalizedById = winner.finalizedById.ifBlank { att.finalizedById },
+                  finalizedByName = winner.finalizedByName.ifBlank { att.finalizedByName },
+                  recordedAtLocal = winner.recordedAtLocalMillis.takeIf { it > 0L } ?: att.recordedAtLocal,
+                  serverSyncedAt = winner.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
                 )
               )
             }
@@ -267,11 +276,12 @@ class SyncManager(
             val student = studentDao.getByRemoteId(ra.studentRemoteId) ?: continue
             val slotKey = "${student.id}_${ra.date}_${ra.shift}_${ra.period}"
             val pendingDelete = remainingDeletesBySlot[slotKey]
-            if (pendingDelete != null && pendingDelete.clientUpdatedAt >= ra.clientUpdatedAtMillis) {
+            if (!ra.isFinalized && pendingDelete != null && pendingDelete.clientUpdatedAt >= ra.clientUpdatedAtMillis) {
               continue
             }
             val local = attendanceDao.getRecord(student.id, ra.date, ra.shift, ra.period)
             val shouldOverwriteLocal = local == null ||
+              (ra.isFinalized && !local.isFinalized) ||
               (local.syncState == SyncStates.SYNCED && ra.clientUpdatedAtMillis >= local.updatedAt) ||
               ra.clientUpdatedAtMillis > local.updatedAt
             if (shouldOverwriteLocal) {
@@ -292,6 +302,12 @@ class SyncManager(
                   recordedById = ra.recordedById,
                   recordedByName = ra.recordedByName,
                   syncState = SyncStates.SYNCED,
+                  isFinalized = (local?.isFinalized == true) || ra.isFinalized,
+                  finalizedAt = maxOf(local?.finalizedAt ?: 0L, ra.finalizedAtMillis),
+                  finalizedById = ra.finalizedById.ifBlank { local?.finalizedById.orEmpty() },
+                  finalizedByName = ra.finalizedByName.ifBlank { local?.finalizedByName.orEmpty() },
+                  recordedAtLocal = ra.recordedAtLocalMillis.takeIf { it > 0L } ?: (local?.recordedAtLocal ?: 0L),
+                  serverSyncedAt = ra.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
                 )
               )
               pulledAttendance++
@@ -327,12 +343,142 @@ class SyncManager(
           }
         }
 
+        // 6. Push/Pull v2 tables (graceful no-op if supabase_upgrade_v2.sql is not run yet)
+        val scheduleDao = database.departureScheduleDao()
+        val depDao = database.departureRecordDao()
+        val disDao = database.disruptionRecordDao()
+        var pushedDep = 0
+        var pushedDis = 0
+
+        if (activeSession.role == UserRole.ADMIN) {
+          for (sched in scheduleDao.getPendingSync()) {
+            upgradeClient.upsertDepartureSchedule(activeSession.accessToken, sched).onSuccess { saved ->
+              scheduleDao.upsert(saved)
+            }
+          }
+        }
+        upgradeClient.fetchDepartureSchedules(activeSession.accessToken).getOrNull()?.let { remoteSchedules ->
+          if (remoteSchedules.isNotEmpty()) {
+            database.withTransaction {
+              for (rs in remoteSchedules) {
+                val local = scheduleDao.getForDayAndSession(rs.dayOfWeek, rs.session)
+                if (local == null || local.syncState == SyncStates.SYNCED || rs.updatedAt >= local.updatedAt) {
+                  scheduleDao.upsert(rs)
+                }
+              }
+            }
+          }
+        }
+
+        // Push pending departures (idempotent via clientRecordId; never deleted on failure!)
+        for (dep in depDao.getPendingSync()) {
+          val sRemoteId = studentDao.getById(dep.studentId)?.remoteId ?: continue
+          upgradeClient.recordDepartureViaRpc(activeSession.accessToken, sRemoteId, dep).onSuccess { winner ->
+            depDao.markSyncResult(
+              id = dep.id,
+              remoteId = winner.id,
+              syncState = SyncStates.SYNCED,
+              serverSyncedAt = winner.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+              lateMinutes = winner.lateMinutes,
+              recordedById = winner.recordedById,
+              recordedByName = winner.recordedByName,
+            )
+            pushedDep++
+          }
+        }
+        upgradeClient.fetchDepartureRecords(activeSession.accessToken).getOrNull()?.let { remoteDeps ->
+          database.withTransaction {
+            for (rd in remoteDeps) {
+              val student = studentDao.getByRemoteId(rd.studentRemoteId) ?: continue
+              val local = depDao.getByClientId(rd.clientRecordId)
+              if (local == null || (rd.isFinalized && !local.isFinalized) ||
+                (local.syncState == SyncStates.SYNCED && rd.updatedAtMillis >= local.updatedAt)
+              ) {
+                depDao.upsert(
+                  DepartureRecordEntity(
+                    id = local?.id ?: 0L,
+                    clientRecordId = rd.clientRecordId,
+                    studentId = student.id,
+                    date = rd.date,
+                    session = rd.session,
+                    scheduledTime = rd.scheduledTime,
+                    actualTime = rd.actualTime,
+                    lateMinutes = rd.lateMinutes,
+                    reason = rd.reason,
+                    notes = rd.notes,
+                    recordedById = rd.recordedById,
+                    recordedByName = rd.recordedByName,
+                    recordedAtLocal = rd.recordedAtLocalMillis.takeIf { it > 0L } ?: (local?.recordedAtLocal ?: 0L),
+                    serverSyncedAt = rd.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    isFinalized = (local?.isFinalized == true) || rd.isFinalized,
+                    finalizedAt = maxOf(local?.finalizedAt ?: 0L, rd.finalizedAtMillis),
+                    remoteId = rd.id,
+                    syncState = SyncStates.SYNCED,
+                    updatedAt = rd.updatedAtMillis,
+                  )
+                )
+              }
+            }
+          }
+        }
+
+        // Push pending disruptions (X) idempotently via clientRecordId
+        for (dis in disDao.getPendingSync()) {
+          val sRemoteId = studentDao.getById(dis.studentId)?.remoteId ?: continue
+          upgradeClient.recordDisruptionViaRpc(activeSession.accessToken, sRemoteId, dis).onSuccess { winner ->
+            disDao.markSyncResult(
+              id = dis.id,
+              remoteId = winner.id,
+              syncState = SyncStates.SYNCED,
+              serverSyncedAt = winner.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+              recordedById = winner.recordedById,
+              recordedByName = winner.recordedByName,
+            )
+            pushedDis++
+          }
+        }
+        upgradeClient.fetchDisruptionRecords(activeSession.accessToken).getOrNull()?.let { remoteDis ->
+          database.withTransaction {
+            for (rx in remoteDis) {
+              val student = studentDao.getByRemoteId(rx.studentRemoteId) ?: continue
+              val local = disDao.getByClientId(rx.clientRecordId)
+              if (local == null || (rx.isFinalized && !local.isFinalized) ||
+                (local.syncState == SyncStates.SYNCED && rx.updatedAtMillis >= local.updatedAt)
+              ) {
+                disDao.upsert(
+                  DisruptionRecordEntity(
+                    id = local?.id ?: 0L,
+                    clientRecordId = rx.clientRecordId,
+                    studentId = student.id,
+                    date = rx.date,
+                    shift = rx.shift,
+                    period = rx.period,
+                    reason = rx.reason,
+                    notes = rx.notes,
+                    recordedById = rx.recordedById,
+                    recordedByName = rx.recordedByName,
+                    recordedAtLocal = rx.recordedAtLocalMillis.takeIf { it > 0L } ?: (local?.recordedAtLocal ?: 0L),
+                    serverSyncedAt = rx.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    isFinalized = (local?.isFinalized == true) || rx.isFinalized,
+                    finalizedAt = maxOf(local?.finalizedAt ?: 0L, rx.finalizedAtMillis),
+                    remoteId = rx.id,
+                    syncState = SyncStates.SYNCED,
+                    updatedAt = rx.updatedAtMillis,
+                  )
+                )
+              }
+            }
+          }
+        }
+
         val now = System.currentTimeMillis()
         val s = settingsDao.getOnce() ?: SettingsEntity()
         settingsDao.save(s.copy(lastSyncedAt = now, lastSyncError = ""))
         _status.value = SyncStatus(isOnline = true, isSyncing = false, lastSyncedAt = now, lastError = null)
         buildString {
           append("Synced (↑${pushedStudents}s/${pushedAttendance}a")
+          if (pushedDep > 0) append("/${pushedDep}dep")
+          if (pushedDis > 0) append("/${pushedDis}x")
           if (pushedDeletions > 0) append("/-${pushedDeletions}d")
           append(", ↓${remoteStudents.size}s/${pulledAttendance}a")
           if (restoredConflicts > 0) append(", ${restoredConflicts} kept newer")

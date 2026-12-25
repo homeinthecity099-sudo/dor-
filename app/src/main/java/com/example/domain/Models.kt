@@ -53,12 +53,24 @@ enum class ReportRange {
   YEARLY,
 }
 
+enum class DepartureSession(val code: String) {
+  MORNING("MORNING"),
+  EVENING("EVENING");
+
+  companion object {
+    fun fromCode(code: String?): DepartureSession =
+      if (code?.trim()?.uppercase() == "EVENING") EVENING else MORNING
+  }
+}
+
 enum class AppDestination {
   DASHBOARD,
   ADMIN_OVERVIEW,
   DAILY_SHEET,
   EXCEL_MATRIX,
   SEPARATED_LISTS,
+  LATE_DEPARTURES,
+  STATISTICS,
   STUDENTS,
   ADMIN_PANEL,
   REPORTS,
@@ -224,3 +236,46 @@ data class BackupPreview(
   val rawJson: String,
   val isLegacyFormat: Boolean,
 )
+
+data class StudentAdvancedStats(
+  val student: StudentEntity,
+  val presentCount: Int,
+  val latePrepCount: Int,
+  val latePrepMinutes: Int,
+  val absentCount: Int,
+  val excusedCount: Int,
+  val sickCount: Int,
+  val leaveCount: Int,
+  val totalMarkedPeriods: Int,
+  val morningLateDepartures: Int,
+  val morningLateMinutes: Int,
+  val eveningLateDepartures: Int,
+  val eveningLateMinutes: Int,
+  val disruptionCount: Int,
+  val standing: StandingLevel,
+) {
+  val totalLateDepartures: Int get() = morningLateDepartures + eveningLateDepartures
+  val totalDepartureLateMinutes: Int get() = morningLateMinutes + eveningLateMinutes
+  val totalAllLateMinutes: Int get() = latePrepMinutes + totalDepartureLateMinutes
+  val attendancePercent: Double get() = AttendanceCalculator.attendancePercentage(presentCount, latePrepCount, totalMarkedPeriods)
+}
+
+data class PeriodComparisonSnapshot(
+  val label: String,
+  val startDate: String,
+  val endDate: String,
+  val attendancePercent: Double,
+  val absences: Int,
+  val latePrepCount: Int,
+  val lateDepartures: Int,
+  val totalLateMinutes: Int,
+  val disruptions: Int,
+)
+
+data class WeeklyMonthlyComparison(
+  val thisWeek: PeriodComparisonSnapshot,
+  val lastWeek: PeriodComparisonSnapshot,
+  val thisMonth: PeriodComparisonSnapshot,
+  val lastMonth: PeriodComparisonSnapshot,
+)
+

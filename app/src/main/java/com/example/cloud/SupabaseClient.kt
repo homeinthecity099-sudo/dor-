@@ -34,6 +34,12 @@ data class RemoteAttendanceRow(
   val recordedById: String,
   val recordedByName: String,
   val clientUpdatedAtMillis: Long,
+  val isFinalized: Boolean = false,
+  val finalizedAtMillis: Long = 0L,
+  val finalizedById: String = "",
+  val finalizedByName: String = "",
+  val recordedAtLocalMillis: Long = 0L,
+  val serverSyncedAtMillis: Long = 0L,
 )
 
 data class DeleteAttendanceResult(
@@ -81,13 +87,18 @@ class SupabaseClient(
 ) {
   private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-  private fun baseUrl(): String {
+  internal fun baseUrl(): String {
     val u = baseUrlProvider().trim().trimEnd('/')
     check(u.startsWith("https://")) { "Supabase URL must use HTTPS." }
     return u
   }
 
-  private fun key(): String = apiKeyProvider()
+  internal fun key(): String = apiKeyProvider()
+
+  internal fun jsonMediaType() = jsonMedia
+
+  internal fun execObj(request: Request): JSONObject = executeJsonObject(request)
+  internal fun execArr(request: Request): JSONArray = executeJsonArray(request)
 
   suspend fun signIn(email: String, password: String): Result<UserSession> = withContext(Dispatchers.IO) {
     runCatching {
@@ -603,7 +614,8 @@ class SupabaseClient(
     record: AttendanceEntity,
   ): Result<RemoteAttendanceRow> = withContext(Dispatchers.IO) {
     runCatching {
-      val payload = JSONObject()
+      val localTs = record.recordedAtLocal.takeIf { it > 0L } ?: record.updatedAt
+      val v2Payload = JSONObject()
         .put("p_student_id", studentRemoteId)
         .put("p_date", record.date)
         .put("p_shift", record.shift)
@@ -613,14 +625,42 @@ class SupabaseClient(
         .put("p_reason", record.reason)
         .put("p_notes", record.notes)
         .put("p_client_updated_at", formatIsoTimestamp(record.updatedAt))
+        .put("p_is_finalized", record.isFinalized)
+        .put("p_recorded_at_local", formatIsoTimestamp(localTs))
       val req = Request.Builder()
         .url("${baseUrl()}/rest/v1/rpc/upsert_attendance_record")
         .header("apikey", key())
         .header("Authorization", "Bearer $accessToken")
         .header("Content-Type", "application/json")
-        .post(payload.toString().toRequestBody(jsonMedia))
+        .post(v2Payload.toString().toRequestBody(jsonMedia))
         .build()
-      val o = executeJsonObject(req)
+      val o = try {
+        executeJsonObject(req)
+      } catch (e: Exception) {
+        val msg = e.message.orEmpty()
+        if (msg.contains("function", ignoreCase = true) || msg.contains("p_is_finalized", ignoreCase = true)) {
+          // Graceful backward-compatibility fallback before supabase_upgrade_v2.sql is run
+          val v1Payload = JSONObject()
+            .put("p_student_id", studentRemoteId)
+            .put("p_date", record.date)
+            .put("p_shift", record.shift)
+            .put("p_period", record.period)
+            .put("p_status", record.status)
+            .put("p_late_minutes", record.lateMinutes.coerceAtLeast(0))
+            .put("p_reason", record.reason)
+            .put("p_notes", record.notes)
+            .put("p_client_updated_at", formatIsoTimestamp(record.updatedAt))
+          executeJsonObject(
+            Request.Builder()
+              .url("${baseUrl()}/rest/v1/rpc/upsert_attendance_record")
+              .header("apikey", key())
+              .header("Authorization", "Bearer $accessToken")
+              .header("Content-Type", "application/json")
+              .post(v1Payload.toString().toRequestBody(jsonMedia))
+              .build()
+          )
+        } else throw e
+      }
       parseRemoteAttendance(o)
     }
   }
@@ -628,13 +668,27 @@ class SupabaseClient(
   suspend fun fetchAttendanceRecords(accessToken: String): Result<List<RemoteAttendanceRow>> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val req = Request.Builder()
-          .url("${baseUrl()}/rest/v1/attendance_records?select=id,student_id,date,shift,period,status,late_minutes,reason,notes,recorded_by,recorded_by_name,client_updated_at,updated_at&order=date.desc")
-          .header("apikey", key())
-          .header("Authorization", "Bearer $accessToken")
-          .get()
-          .build()
-        val arr = executeJsonArray(req)
+        val v2Select = "id,student_id,date,shift,period,status,late_minutes,reason,notes,recorded_by,recorded_by_name,client_updated_at,updated_at,is_finalized,finalized_at,finalized_by,finalized_by_name,recorded_at_local,server_synced_at"
+        val v1Select = "id,student_id,date,shift,period,status,late_minutes,reason,notes,recorded_by,recorded_by_name,client_updated_at,updated_at"
+        val arr = try {
+          executeJsonArray(
+            Request.Builder()
+              .url("${baseUrl()}/rest/v1/attendance_records?select=$v2Select&order=date.desc")
+              .header("apikey", key())
+              .header("Authorization", "Bearer $accessToken")
+              .get()
+              .build()
+          )
+        } catch (_: Exception) {
+          executeJsonArray(
+            Request.Builder()
+              .url("${baseUrl()}/rest/v1/attendance_records?select=$v1Select&order=date.desc")
+              .header("apikey", key())
+              .header("Authorization", "Bearer $accessToken")
+              .get()
+              .build()
+          )
+        }
         (0 until arr.length()).mapNotNull { i ->
           val o = arr.optJSONObject(i) ?: return@mapNotNull null
           parseRemoteAttendance(o)
@@ -682,17 +736,27 @@ class SupabaseClient(
   ): Result<List<CachedServerAuditEntity>> = withContext(Dispatchers.IO) {
     runCatching {
       val safeLimit = limit.coerceIn(1, 500)
-      val req = Request.Builder()
-        .url(
-          "${baseUrl()}/rest/v1/audit_logs" +
-            "?select=id,event_time,date,shift,period,student_name,actor_name,action,previous_status,new_status,detail" +
-            "&order=event_time.desc&limit=$safeLimit"
+      val v2Select = "id,event_time,date,shift,period,student_name,actor_name,action,previous_status,new_status,detail,record_type,recorded_values,synced_from_offline"
+      val v1Select = "id,event_time,date,shift,period,student_name,actor_name,action,previous_status,new_status,detail"
+      val arr = try {
+        executeJsonArray(
+          Request.Builder()
+            .url("${baseUrl()}/rest/v1/audit_logs?select=$v2Select&order=event_time.desc&limit=$safeLimit")
+            .header("apikey", key())
+            .header("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
         )
-        .header("apikey", key())
-        .header("Authorization", "Bearer $accessToken")
-        .get()
-        .build()
-      val arr = executeJsonArray(req)
+      } catch (_: Exception) {
+        executeJsonArray(
+          Request.Builder()
+            .url("${baseUrl()}/rest/v1/audit_logs?select=$v1Select&order=event_time.desc&limit=$safeLimit")
+            .header("apikey", key())
+            .header("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+        )
+      }
       (0 until arr.length()).mapNotNull { i ->
         val o = arr.optJSONObject(i) ?: return@mapNotNull null
         CachedServerAuditEntity(
@@ -707,6 +771,9 @@ class SupabaseClient(
           previousStatus = o.optString("previous_status"),
           newStatus = o.optString("new_status"),
           detail = o.optString("detail"),
+          recordType = o.optString("record_type"),
+          recordedValues = o.optString("recorded_values"),
+          syncedFromOffline = o.optBoolean("synced_from_offline", false),
         )
       }
     }
@@ -769,6 +836,12 @@ class SupabaseClient(
     clientUpdatedAtMillis = parseIsoTimestamp(
       o.optString("client_updated_at").ifBlank { o.optString("updated_at") }
     ),
+    isFinalized = o.optBoolean("is_finalized", false),
+    finalizedAtMillis = parseIsoTimestamp(o.optString("finalized_at")),
+    finalizedById = if (o.isNull("finalized_by")) "" else o.optString("finalized_by"),
+    finalizedByName = o.optString("finalized_by_name"),
+    recordedAtLocalMillis = parseIsoTimestamp(o.optString("recorded_at_local")),
+    serverSyncedAtMillis = parseIsoTimestamp(o.optString("server_synced_at")),
   )
 
   private fun parseAuthSession(

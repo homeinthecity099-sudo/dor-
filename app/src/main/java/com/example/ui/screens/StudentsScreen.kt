@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.StudentEntity
 import com.example.domain.AttendanceCalculator
 import com.example.domain.AttendanceStatus
+import com.example.domain.InstantSearch
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.AddEditStudentDialog
 import com.example.ui.components.EmptyStatePanel
@@ -85,15 +86,14 @@ fun StudentsScreen(
     ).associateBy { it.student.id }
   }
 
+  val disruptionCountByStudent = remember(state.disruptionRecords) {
+    state.disruptionRecords.groupingBy { it.studentId }.eachCount()
+  }
+
   val filtered = remember(state.students, searchQuery, showArchived, filterClass, filterRoom, filterGroup) {
-    val q = searchQuery.trim().lowercase()
     state.students.filter { st ->
       val matchArchive = st.isArchived == showArchived
-      val matchQ = q.isEmpty() ||
-        st.fullName.lowercase().contains(q) ||
-        st.studentCode.lowercase().contains(q) ||
-        st.room.lowercase().contains(q) ||
-        st.gradeClass.lowercase().contains(q)
+      val matchQ = InstantSearch.matchesStudent(st, searchQuery)
       val matchClass = filterClass == null || st.gradeClass == filterClass
       val matchRoom = filterRoom == null || st.room == filterRoom
       val matchGroup = filterGroup == null || st.groupName == filterGroup
@@ -212,8 +212,10 @@ fun StudentsScreen(
                 )
                 if (summary != null) {
                   val pct = if (summary.totalMarkedPeriods == 0) "—" else String.format(Locale.US, "%.1f%%", summary.attendancePercent)
+                  val xCount = disruptionCountByStudent[student.id] ?: 0
+                  val xPart = if (xCount > 0) " X:$xCount" else ""
                   Text(
-                    "P:${summary.presentPeriods} L:${summary.latePeriods} (${summary.totalLateMinutes}m) A:${summary.absentPeriods} E:${summary.excusedPeriods} S:${summary.sickPeriods} • $pct",
+                    "P:${summary.presentPeriods} L:${summary.latePeriods} (${summary.totalLateMinutes}m) A:${summary.absentPeriods} E:${summary.excusedPeriods} S:${summary.sickPeriods}$xPart • $pct",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                   )
@@ -309,17 +311,64 @@ fun StudentsScreen(
     val history = remember(st.id, state.attendance) {
       state.attendance.filter { it.studentId == st.id }.sortedWith(compareByDescending<com.example.data.AttendanceEntity> { it.date }.thenBy { it.shift }.thenBy { it.period })
     }
+    val disruptions = remember(st.id, state.disruptionRecords) {
+      state.disruptionRecords.filter { it.studentId == st.id }.sortedByDescending { it.date }
+    }
     AlertDialog(
       onDismissRequest = { historyStudent = null },
       title = { Text("${strings.history}: ${st.fullName}") },
       text = {
-        if (history.isEmpty()) {
-          Text("No attendance marks recorded yet.")
+        if (history.isEmpty() && disruptions.isEmpty()) {
+          Text("No attendance marks or disruptions recorded yet.")
         } else {
           LazyColumn(
-            modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
           ) {
+            if (disruptions.isNotEmpty()) {
+              item {
+                Text(
+                  "${strings.disruptionTitle} (${disruptions.size})",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.error,
+                )
+              }
+              items(disruptions, key = { "dis_${it.id}" }) { dis ->
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                  ) {
+                    Text(
+                      "X",
+                      style = MaterialTheme.typography.labelMedium,
+                      color = MaterialTheme.colorScheme.onErrorContainer,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                  }
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text("${dis.date} • S${dis.shift} • Соати ${dis.period}", style = MaterialTheme.typography.bodySmall)
+                    if (dis.reason.isNotBlank()) {
+                      Text(dis.reason, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                  }
+                }
+              }
+            }
+            if (history.isNotEmpty()) {
+              item {
+                Text(
+                  "Attendance (${history.size})",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.padding(top = 4.dp),
+                )
+              }
+            }
             items(history) { rec ->
               val status = AttendanceStatus.fromCode(rec.status)
               Row(
@@ -329,7 +378,8 @@ fun StudentsScreen(
               ) {
                 StatusCodeBadge(status)
                 Column(modifier = Modifier.weight(1f)) {
-                  Text("${rec.date} • S${rec.shift} • Соати ${rec.period}", style = MaterialTheme.typography.bodySmall)
+                  val lockLabel = if (rec.isFinalized) " • LOCKED" else ""
+                  Text("${rec.date} • S${rec.shift} • Соати ${rec.period}$lockLabel", style = MaterialTheme.typography.bodySmall)
                   val detail = buildString {
                     if (status == AttendanceStatus.LATE && rec.lateMinutes > 0) append("${rec.lateMinutes}m late ")
                     if (rec.reason.isNotBlank()) append(rec.reason)

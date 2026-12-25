@@ -2,6 +2,9 @@ package com.example.io
 
 import com.example.data.AttendanceEntity
 import com.example.data.AuditLogEntity
+import com.example.data.DepartureRecordEntity
+import com.example.data.DepartureScheduleEntity
+import com.example.data.DisruptionRecordEntity
 import com.example.data.SettingsEntity
 import com.example.data.StudentEntity
 import com.example.domain.AttendanceCalculator
@@ -14,7 +17,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Pure-Kotlin OOXML (.xlsx) workbook generator producing a genuine 7-sheet formatted Excel file:
+ * Pure-Kotlin OOXML (.xlsx) workbook generator producing a genuine 10-sheet formatted Excel file:
  * 1. Daily Sheet
  * 2. Study Prep Matrix
  * 3. Summary
@@ -22,6 +25,9 @@ import java.util.zip.ZipOutputStream
  * 5. Late Students
  * 6. Excused & Sick
  * 7. Daily Log
+ * 8. Late Departures (AM/PM)
+ * 9. Disruptions (X)
+ * 10. Student Statistics
  * Zero external dependencies, 100% offline, with formulas, colors, borders, headers, and print setup.
  */
 object XlsxExporter {
@@ -51,16 +57,21 @@ object XlsxExporter {
     focusDate: String,
     startDate: String,
     endDate: String,
+    departures: List<DepartureRecordEntity> = emptyList(),
+    disruptions: List<DisruptionRecordEntity> = emptyList(),
+    schedules: List<DepartureScheduleEntity> = emptyList(),
   ) {
     val activeStudents = students.filter { !it.isArchived }
     val rangedAttendance = allAttendance.filter { it.date >= startDate && it.date <= endDate }
+    val rangedDepartures = departures.filter { it.date >= startDate && it.date <= endDate }
+    val rangedDisruptions = disruptions.filter { it.date >= startDate && it.date <= endDate }
     val dates = rangedAttendance.map { it.date }.distinct().sorted().ifEmpty { listOf(focusDate) }
     val attMap = AttendanceCalculator.buildAttendanceMap(rangedAttendance)
     val studentById = students.associateBy { it.id }
 
     val sheetSpecs = listOf(
-      "Daily Sheet" to buildDailySheet(activeStudents, allAttendance, settings, focusDate),
-      "Study Prep Matrix" to buildMatrixSheet(activeStudents, rangedAttendance, attMap, dates, settings),
+      "Daily Sheet" to buildDailySheet(activeStudents, allAttendance, disruptions, settings, focusDate),
+      "Study Prep Matrix" to buildMatrixSheet(activeStudents, rangedAttendance, attMap, rangedDisruptions, dates, settings),
       "Summary" to buildSummarySheet(activeStudents, rangedAttendance, settings, startDate, endDate),
       "Absent Students" to buildStatusSheet(
         AttendanceStatus.ABSENT, "Absent Students ($startDate to $endDate)", students, rangedAttendance, false
@@ -70,6 +81,9 @@ object XlsxExporter {
       ),
       "Excused & Sick" to buildExcusedSickSheet(students, rangedAttendance, startDate, endDate),
       "Daily Log" to buildAuditLogSheet(auditLogs, startDate, endDate, studentById),
+      "Late Departures" to buildDeparturesSheet(rangedDepartures, studentById, schedules, startDate, endDate),
+      "Disruptions (X)" to buildDisruptionsSheet(rangedDisruptions, studentById, startDate, endDate),
+      "Student Statistics" to buildStudentStatsSheet(activeStudents, rangedAttendance, rangedDepartures, rangedDisruptions, settings, startDate, endDate),
     )
 
     ZipOutputStream(outputStream).use { zip ->
@@ -116,12 +130,14 @@ object XlsxExporter {
   private fun buildDailySheet(
     students: List<StudentEntity>,
     allAttendance: List<AttendanceEntity>,
+    allDisruptions: List<DisruptionRecordEntity>,
     settings: SettingsEntity,
     focusDate: String,
   ): String {
     val map = AttendanceCalculator.buildAttendanceMap(allAttendance.filter { it.date == focusDate })
+    val dayDisruptions = allDisruptions.filter { it.date == focusDate }.groupBy { it.studentId }
     val sb = StringBuilder()
-    val widths = listOf(6, 12, 26, 10, 10, 10, 10, 10, 10, 10, 10, 11, 22)
+    val widths = listOf(6, 12, 26, 10, 10, 10, 10, 10, 10, 10, 10, 11, 8, 22)
     sb.append(sheetHeader(widths, landscape = true))
     sb.append("<sheetData>")
     sb.append(rowXml(1, listOf(strCell("A1", "${settings.schoolName} — Daily Sheet ($focusDate)", ST_TITLE))))
@@ -139,7 +155,7 @@ object XlsxExporter {
       "#", "ID", "Full Name", "Class", "Room",
       "S1 Соати 1", "S1 Соати 2", "S1 Соати 3",
       "S2 Соати 1", "S2 Соати 2", "S2 Соати 3",
-      "Late Min", "Notes",
+      "Late Min", "X", "Notes",
     )
     sb.append(rowXml(3, headers.mapIndexed { i, h -> strCell("${colName(i)}3", h, ST_HEADER) }))
 
@@ -165,8 +181,10 @@ object XlsxExporter {
           colIdx++
         }
       }
+      val xCount = dayDisruptions[s.id]?.size ?: 0
       cells.add(numCell("L$r", lateMins, ST_CELL_CENTER))
-      cells.add(strCell("M$r", noteParts.joinToString("; "), ST_CELL))
+      cells.add(numCell("M$r", xCount, if (xCount > 0) ST_ABSENT else ST_CELL_CENTER))
+      cells.add(strCell("N$r", noteParts.joinToString("; "), ST_CELL))
       sb.append(rowXml(r, cells))
     }
 
@@ -199,14 +217,16 @@ object XlsxExporter {
     students: List<StudentEntity>,
     rangedAttendance: List<AttendanceEntity>,
     attMap: Map<AttendanceKey, AttendanceEntity>,
+    rangedDisruptions: List<DisruptionRecordEntity>,
     dates: List<String>,
     settings: SettingsEntity,
   ): String {
     // Cap matrix export columns to keep Excel responsive if multi-year range selected
     val exportDates = if (dates.size > 60) dates.takeLast(60) else dates
+    val disCountByStudent = rangedDisruptions.groupingBy { it.studentId }.eachCount()
     val widths = mutableListOf(5, 24, 9, 8)
     exportDates.forEach { widths.addAll(listOf(4, 4, 4)) }
-    widths.addAll(listOf(6, 6, 6, 8, 6, 6, 9, 12))
+    widths.addAll(listOf(6, 6, 6, 8, 6, 6, 6, 9, 12))
 
     val sb = StringBuilder()
     sb.append(sheetHeader(widths, landscape = true))
@@ -227,7 +247,7 @@ object XlsxExporter {
       }
     }
     val statStartCol = c
-    listOf("P", "A", "L", "Min", "E", "S", "%", "Standing").forEach { lbl ->
+    listOf("P", "A", "L", "Min", "E", "S", "X", "%", "Standing").forEach { lbl ->
       headerRow.add(strCell("${colName(c)}2", lbl, ST_HEADER))
       c++
     }
@@ -265,14 +285,17 @@ object XlsxExporter {
       val mCol = colName(statStartCol + 3)
       val eCol = colName(statStartCol + 4)
       val sCol = colName(statStartCol + 5)
-      val pctCol = colName(statStartCol + 6)
-      val stCol = colName(statStartCol + 7)
+      val xCol = colName(statStartCol + 6)
+      val pctCol = colName(statStartCol + 7)
+      val stCol = colName(statStartCol + 8)
+      val xCount = disCountByStudent[s.id] ?: 0
       cells.add(formulaCell("$pCol$r", "COUNTIF($rangeRef,\"P\")", ST_CELL_CENTER))
       cells.add(formulaCell("$aCol$r", "COUNTIF($rangeRef,\"A\")", ST_CELL_CENTER))
       cells.add(formulaCell("$lCol$r", "COUNTIF($rangeRef,\"L\")", ST_CELL_CENTER))
       cells.add(numCell("$mCol$r", lateMins, ST_CELL_CENTER))
       cells.add(formulaCell("$eCol$r", "COUNTIF($rangeRef,\"E\")", ST_CELL_CENTER))
       cells.add(formulaCell("$sCol$r", "COUNTIF($rangeRef,\"S\")", ST_CELL_CENTER))
+      cells.add(numCell("$xCol$r", xCount, if (xCount > 0) ST_ABSENT else ST_CELL_CENTER))
       cells.add(
         formulaCell(
           "$pctCol$r",
@@ -488,6 +511,157 @@ object XlsxExporter {
             strCell("F$r", log.previousStatus, ST_CELL_CENTER),
             strCell("G$r", log.newStatus, ST_CELL_CENTER),
             strCell("H$r", log.detail, ST_CELL),
+          ),
+        )
+      )
+    }
+    sb.append("</sheetData>")
+    sb.append(pageSetupXml())
+    sb.append("</worksheet>")
+    return sb.toString()
+  }
+
+  private fun buildDeparturesSheet(
+    departures: List<DepartureRecordEntity>,
+    studentById: Map<Long, StudentEntity>,
+    schedules: List<DepartureScheduleEntity>,
+    startDate: String,
+    endDate: String,
+  ): String {
+    val sb = StringBuilder()
+    sb.append(sheetHeader(listOf(12, 10, 11, 24, 9, 10, 9, 10, 10, 10, 10, 22, 16), landscape = true))
+    sb.append("<sheetData>")
+    sb.append(rowXml(1, listOf(strCell("A1", "Late Students / Dormitory Departure (Дермондагон) — $startDate to $endDate", ST_TITLE))))
+    val headers = listOf("Date", "Session", "ID", "Full Name", "Class", "Group", "Room", "Scheduled", "Actual", "Late Min", "Finalized", "Reason", "Recorded By")
+    sb.append(rowXml(2, headers.mapIndexed { i, h -> strCell("${colName(i)}2", h, ST_HEADER) }))
+    departures.sortedWith(compareByDescending<DepartureRecordEntity> { it.date }.thenByDescending { it.lateMinutes })
+      .forEachIndexed { idx, rec ->
+        val r = 3 + idx
+        val s = studentById[rec.studentId]
+        sb.append(
+          rowXml(
+            r,
+            listOf(
+              strCell("A$r", rec.date, ST_CELL_CENTER),
+              strCell("B$r", rec.session, ST_CELL_CENTER),
+              strCell("C$r", s?.studentCode.orEmpty(), ST_CELL_CENTER),
+              strCell("D$r", s?.fullName ?: "#${rec.studentId}", ST_CELL),
+              strCell("E$r", s?.gradeClass.orEmpty(), ST_CELL_CENTER),
+              strCell("F$r", s?.groupName.orEmpty(), ST_CELL_CENTER),
+              strCell("G$r", s?.room.orEmpty(), ST_CELL_CENTER),
+              strCell("H$r", rec.scheduledTime, ST_CELL_CENTER),
+              strCell("I$r", rec.actualTime, ST_CELL_CENTER),
+              numCell("J$r", rec.lateMinutes, if (rec.lateMinutes > 0) ST_LATE else ST_PRESENT),
+              strCell("K$r", if (rec.isFinalized) "LOCKED" else "Open", ST_CELL_CENTER),
+              strCell("L$r", rec.reason, ST_CELL),
+              strCell("M$r", rec.recordedByName, ST_CELL),
+            ),
+          )
+        )
+      }
+    sb.append("</sheetData>")
+    sb.append(pageSetupXml())
+    sb.append("</worksheet>")
+    return sb.toString()
+  }
+
+  private fun buildDisruptionsSheet(
+    disruptions: List<DisruptionRecordEntity>,
+    studentById: Map<Long, StudentEntity>,
+    startDate: String,
+    endDate: String,
+  ): String {
+    val sb = StringBuilder()
+    sb.append(sheetHeader(listOf(12, 11, 24, 9, 10, 9, 7, 10, 10, 26, 16), landscape = true))
+    sb.append("<sheetData>")
+    sb.append(rowXml(1, listOf(strCell("A1", "Study Preparation Disruptions — X (Халал расондан) — $startDate to $endDate", ST_TITLE))))
+    val headers = listOf("Date", "ID", "Full Name", "Class", "Group", "Room", "Shift", "Period", "Finalized", "Reason", "Recorded By")
+    sb.append(rowXml(2, headers.mapIndexed { i, h -> strCell("${colName(i)}2", h, ST_HEADER) }))
+    disruptions.sortedByDescending { it.date }.forEachIndexed { idx, dis ->
+      val r = 3 + idx
+      val s = studentById[dis.studentId]
+      sb.append(
+        rowXml(
+          r,
+          listOf(
+            strCell("A$r", dis.date, ST_CELL_CENTER),
+            strCell("B$r", s?.studentCode.orEmpty(), ST_CELL_CENTER),
+            strCell("C$r", s?.fullName ?: "#${dis.studentId}", ST_CELL),
+            strCell("D$r", s?.gradeClass.orEmpty(), ST_CELL_CENTER),
+            strCell("E$r", s?.groupName.orEmpty(), ST_CELL_CENTER),
+            strCell("F$r", s?.room.orEmpty(), ST_CELL_CENTER),
+            numCell("G$r", dis.shift, ST_CELL_CENTER),
+            strCell("H$r", "Соати ${dis.period}", ST_CELL_CENTER),
+            strCell("I$r", if (dis.isFinalized) "LOCKED" else "Open", ST_CELL_CENTER),
+            strCell("J$r", dis.reason.ifBlank { "Халал расондан" }, ST_CELL),
+            strCell("K$r", dis.recordedByName, ST_CELL),
+          ),
+        )
+      )
+    }
+    sb.append("</sheetData>")
+    sb.append(pageSetupXml())
+    sb.append("</worksheet>")
+    return sb.toString()
+  }
+
+  private fun buildStudentStatsSheet(
+    students: List<StudentEntity>,
+    attendance: List<AttendanceEntity>,
+    departures: List<DepartureRecordEntity>,
+    disruptions: List<DisruptionRecordEntity>,
+    settings: SettingsEntity,
+    startDate: String,
+    endDate: String,
+  ): String {
+    val stats = AttendanceCalculator.calculateAdvancedStudentStats(
+      students = students,
+      attendance = attendance,
+      departures = departures,
+      disruptions = disruptions,
+      settings = settings,
+    )
+    val sb = StringBuilder()
+    sb.append(sheetHeader(listOf(11, 24, 9, 10, 8, 8, 8, 8, 9, 8, 8, 8, 8, 8, 8, 10, 10, 8, 9, 12), landscape = true))
+    sb.append("<sheetData>")
+    sb.append(rowXml(1, listOf(strCell("A1", "${settings.schoolName} — Student Statistics ($startDate to $endDate)", ST_TITLE))))
+    val headers = listOf(
+      "ID", "Full Name", "Class", "Group", "Room",
+      "Marked", "Present", "Prep L", "Prep Min", "Absent", "Excused", "Sick", "Leave",
+      "AM Late", "PM Late", "Dep Min", "Total Min", "X", "Att %", "Standing",
+    )
+    sb.append(rowXml(2, headers.mapIndexed { i, h -> strCell("${colName(i)}2", h, ST_HEADER) }))
+    stats.forEachIndexed { idx, s ->
+      val r = 3 + idx
+      val stStyle = when (s.standing) {
+        StandingLevel.CRITICAL -> ST_ABSENT
+        StandingLevel.ATTENTION -> ST_LATE
+        StandingLevel.NORMAL -> ST_PRESENT
+      }
+      sb.append(
+        rowXml(
+          r,
+          listOf(
+            strCell("A$r", s.student.studentCode, ST_CELL_CENTER),
+            strCell("B$r", s.student.fullName, ST_CELL),
+            strCell("C$r", s.student.gradeClass, ST_CELL_CENTER),
+            strCell("D$r", s.student.groupName, ST_CELL_CENTER),
+            strCell("E$r", s.student.room, ST_CELL_CENTER),
+            numCell("F$r", s.totalMarkedPeriods, ST_CELL_CENTER),
+            numCell("G$r", s.presentCount, ST_CELL_CENTER),
+            numCell("H$r", s.latePrepCount, ST_CELL_CENTER),
+            numCell("I$r", s.latePrepMinutes, ST_CELL_CENTER),
+            numCell("J$r", s.absentCount, if (s.absentCount > 0) ST_ABSENT else ST_CELL_CENTER),
+            numCell("K$r", s.excusedCount, ST_CELL_CENTER),
+            numCell("L$r", s.sickCount, ST_CELL_CENTER),
+            numCell("M$r", s.leaveCount, ST_CELL_CENTER),
+            numCell("N$r", s.morningLateDepartures, ST_CELL_CENTER),
+            numCell("O$r", s.eveningLateDepartures, ST_CELL_CENTER),
+            numCell("P$r", s.totalDepartureLateMinutes, ST_CELL_CENTER),
+            numCell("Q$r", s.totalAllLateMinutes, if (s.totalAllLateMinutes > 0) ST_LATE else ST_CELL_CENTER),
+            numCell("R$r", s.disruptionCount, if (s.disruptionCount > 0) ST_ABSENT else ST_CELL_CENTER),
+            numDoubleCell("S$r", s.attendancePercent / 100.0, ST_PERCENT),
+            strCell("T$r", s.standing.name, stStyle),
           ),
         )
       )

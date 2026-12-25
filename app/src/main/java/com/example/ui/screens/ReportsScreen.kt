@@ -20,12 +20,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -33,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,12 +44,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.domain.AttendanceCalculator
 import com.example.domain.DateUtils
 import com.example.domain.GroupBreakdown
 import com.example.domain.ReportRange
+import com.example.io.PdfReportRequest
+import com.example.io.PdfReportScope
 import com.example.io.PrintHelper
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.EmptyStatePanel
@@ -58,37 +65,61 @@ import java.util.Locale
 fun ReportsScreen(
   state: StudyPrepUiState,
   onExportExcel: (startDate: String, endDate: String) -> Unit,
+  onExportPdf: ((PdfReportRequest) -> Unit)? = null,
+  onSharePdf: ((PdfReportRequest) -> Unit)? = null,
 ) {
   val strings = state.strings
   val context = LocalContext.current
   val dark = LocalIsDarkTheme.current
 
-  var range by remember { mutableStateOf(ReportRange.MONTHLY) }
+  var rangeMode by remember { mutableIntStateOf(2) } // 0=Daily, 1=Weekly, 2=Monthly, 3=Yearly, 4=Custom
+  var customStart by remember { mutableStateOf(DateUtils.addDays(state.selectedDate, -30)) }
+  var customEnd by remember { mutableStateOf(state.selectedDate) }
+  var pdfScope by remember { mutableStateOf(PdfReportScope.SUMMARY) }
+  var scopeClassFilter by remember(state.availableClasses) { mutableStateOf(state.availableClasses.firstOrNull().orEmpty()) }
+  var scopeRoomFilter by remember(state.availableRooms) { mutableStateOf(state.availableRooms.firstOrNull().orEmpty()) }
   var compareDateA by remember(state.selectedDate) { mutableStateOf(state.selectedDate) }
   var compareDateB by remember(state.allDates, state.selectedDate) {
     mutableStateOf(state.allDates.lastOrNull { it != state.selectedDate } ?: DateUtils.addDays(state.selectedDate, -1))
   }
   var selectedStudentId by remember(state.activeStudents) { mutableStateOf(state.activeStudents.firstOrNull()?.id) }
 
-  val (startDate, endDate, rangeLabel) = remember(range, state.selectedDate) {
-    when (range) {
-      ReportRange.DAILY -> Triple(state.selectedDate, state.selectedDate, "${strings.daily}: ${state.selectedDate}")
-      ReportRange.WEEKLY -> {
-        val s = DateUtils.startOfWeek(state.selectedDate)
-        val e = DateUtils.addDays(s, 6)
+  val (startDate, endDate, rangeLabel) = remember(rangeMode, state.selectedDate, customStart, customEnd) {
+    when (rangeMode) {
+      0 -> Triple(state.selectedDate, state.selectedDate, "${strings.daily}: ${state.selectedDate}")
+      1 -> {
+        val (s, e) = DateUtils.rangeFor(ReportRange.WEEKLY, state.selectedDate)
         Triple(s, e, "${strings.weekly}: $s – $e")
       }
-      ReportRange.MONTHLY -> {
-        val s = DateUtils.startOfMonth(state.selectedDate)
-        val e = DateUtils.endOfMonth(state.selectedDate)
+      2 -> {
+        val (s, e) = DateUtils.rangeFor(ReportRange.MONTHLY, state.selectedDate)
         Triple(s, e, "${strings.monthly}: ${DateUtils.monthKey(state.selectedDate)}")
       }
-      ReportRange.YEARLY -> {
-        val s = DateUtils.startOfYear(state.selectedDate)
-        val e = DateUtils.endOfYear(state.selectedDate)
+      3 -> {
+        val (s, e) = DateUtils.rangeFor(ReportRange.YEARLY, state.selectedDate)
         Triple(s, e, "${strings.yearly}: ${s.take(4)}")
       }
+      else -> {
+        val s = if (DateUtils.isValidDate(customStart)) customStart else DateUtils.addDays(state.selectedDate, -30)
+        val e = if (DateUtils.isValidDate(customEnd)) customEnd else state.selectedDate
+        val ordered = if (s <= e) s to e else e to s
+        Triple(ordered.first, ordered.second, "${strings.customRange}: ${ordered.first} – ${ordered.second}")
+      }
     }
+  }
+
+  val currentPdfRequest = remember(pdfScope, startDate, endDate, scopeClassFilter, scopeRoomFilter, selectedStudentId) {
+    PdfReportRequest(
+      scope = pdfScope,
+      startDate = startDate,
+      endDate = endDate,
+      filterValue = when (pdfScope) {
+        PdfReportScope.CLASSROOM -> scopeClassFilter
+        PdfReportScope.ROOM -> scopeRoomFilter
+        else -> ""
+      },
+      studentId = if (pdfScope == PdfReportScope.STUDENT) selectedStudentId else null,
+    )
   }
 
   val report = remember(startDate, endDate, rangeLabel, state.students, state.attendance) {
@@ -108,18 +139,16 @@ fun ReportsScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-        val opts = listOf(
-          ReportRange.DAILY to strings.daily,
-          ReportRange.WEEKLY to strings.weekly,
-          ReportRange.MONTHLY to strings.monthly,
-          ReportRange.YEARLY to strings.yearly,
-        )
-        opts.forEachIndexed { idx, (r, lbl) ->
+      SingleChoiceSegmentedButtonRow(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+      ) {
+        val opts = listOf(strings.daily, strings.weekly, strings.monthly, strings.yearly, strings.customRange)
+        opts.forEachIndexed { idx, lbl ->
           SegmentedButton(
-            selected = range == r,
-            onClick = { range = r },
+            selected = rangeMode == idx,
+            onClick = { rangeMode = idx },
             shape = SegmentedButtonDefaults.itemShape(idx, opts.size),
+            modifier = Modifier.testTag("reports_range_$idx"),
           ) {
             Text(lbl, maxLines = 1)
           }
@@ -127,12 +156,109 @@ fun ReportsScreen(
       }
     }
 
+    if (rangeMode == 4) {
+      item {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedTextField(
+            value = customStart,
+            onValueChange = { customStart = it.take(10) },
+            label = { Text("Start (YYYY-MM-DD)") },
+            singleLine = true,
+            isError = customStart.isNotBlank() && !DateUtils.isValidDate(customStart),
+            modifier = Modifier.weight(1f).testTag("reports_custom_start"),
+          )
+          OutlinedTextField(
+            value = customEnd,
+            onValueChange = { customEnd = it.take(10) },
+            label = { Text("End (YYYY-MM-DD)") },
+            singleLine = true,
+            isError = customEnd.isNotBlank() && !DateUtils.isValidDate(customEnd),
+            modifier = Modifier.weight(1f).testTag("reports_custom_end"),
+          )
+        }
+      }
+    }
+
+    // Report Scope Selector for PDF
     item {
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { onExportExcel(startDate, endDate) }) {
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Report Scope (PDF / Excel)", style = MaterialTheme.typography.labelLarge)
+        Row(
+          modifier = Modifier.horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          PdfReportScope.entries.forEach { scope ->
+            FilterChip(
+              selected = pdfScope == scope,
+              onClick = { pdfScope = scope },
+              label = { Text(scope.label, maxLines = 1) },
+              modifier = Modifier.testTag("pdf_scope_${scope.name.lowercase()}"),
+            )
+          }
+        }
+        if (pdfScope == PdfReportScope.CLASSROOM && state.availableClasses.isNotEmpty()) {
+          Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            state.availableClasses.forEach { cls ->
+              FilterChip(
+                selected = scopeClassFilter == cls,
+                onClick = { scopeClassFilter = cls },
+                label = { Text("${strings.gradeClass}: $cls") },
+              )
+            }
+          }
+        }
+        if (pdfScope == PdfReportScope.ROOM && state.availableRooms.isNotEmpty()) {
+          Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            state.availableRooms.forEach { rm ->
+              FilterChip(
+                selected = scopeRoomFilter == rm,
+                onClick = { scopeRoomFilter = rm },
+                label = { Text("${strings.room}: $rm") },
+              )
+            }
+          }
+        }
+      }
+    }
+
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        OutlinedButton(
+          onClick = { onExportExcel(startDate, endDate) },
+          modifier = Modifier.testTag("reports_export_excel"),
+        ) {
           Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(4.dp))
           Text(strings.exportExcel)
+        }
+        if (onExportPdf != null) {
+          OutlinedButton(
+            onClick = { onExportPdf(currentPdfRequest) },
+            modifier = Modifier.testTag("reports_export_pdf"),
+          ) {
+            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(strings.exportPdf)
+          }
+        }
+        if (onSharePdf != null) {
+          OutlinedButton(
+            onClick = { onSharePdf(currentPdfRequest) },
+            modifier = Modifier.testTag("reports_share_pdf"),
+          ) {
+            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Share PDF")
+          }
         }
         OutlinedButton(
           onClick = {
@@ -152,11 +278,12 @@ fun ReportsScreen(
               headers = headers,
               rows = rows,
             )
-          }
+          },
+          modifier = Modifier.testTag("reports_print_button"),
         ) {
           Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(4.dp))
-          Text("Print Report")
+          Text(strings.printReport)
         }
       }
     }

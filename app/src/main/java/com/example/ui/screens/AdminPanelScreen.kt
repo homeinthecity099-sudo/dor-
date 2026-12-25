@@ -23,7 +23,9 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MeetingRoom
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SupervisorAccount
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -47,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -54,7 +57,10 @@ import com.example.cloud.UserRole
 import com.example.data.CachedAssignmentEntity
 import com.example.data.CachedProfileEntity
 import com.example.data.CachedRoomEntity
+import com.example.data.SyncStates
 import com.example.domain.DateUtils
+import com.example.domain.DepartureScheduleCalculator
+import com.example.domain.DepartureSession
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.theme.AttendanceColors
@@ -68,10 +74,12 @@ fun AdminPanelScreen(
   onUpdateTeacherRole: (CachedProfileEntity, UserRole, Boolean) -> Unit,
   onCreateAssignment: (teacherId: String, studentRemoteId: String?, gradeClass: String, groupName: String, room: String) -> Unit,
   onDeleteAssignment: (CachedAssignmentEntity) -> Unit,
+  onSaveDepartureSchedule: ((dayOfWeek: Int, session: DepartureSession, scheduledTime: String) -> Unit)? = null,
 ) {
   var tabIndex by remember { mutableIntStateOf(0) }
   var showRoomDialog by remember { mutableStateOf(false) }
   var showAssignDialog by remember { mutableStateOf(false) }
+  var editingScheduleTarget by remember { mutableStateOf<Triple<Int, DepartureSession, String>?>(null) }
 
   val isAdmin = state.session?.role == UserRole.ADMIN && state.session.isActive
   val dark = LocalIsDarkTheme.current
@@ -87,11 +95,14 @@ fun AdminPanelScreen(
 
   Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     val pendingCount = state.profiles.count { !it.isActive }
-    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+    SingleChoiceSegmentedButtonRow(
+      modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+    ) {
       val tabs = listOf(
-        if (pendingCount > 0) "Staff ($pendingCount)" else "Staff",
+        if (pendingCount > 0) "Staff($pendingCount)" else "Staff",
         "Assign",
         "Rooms",
+        "Sched",
         "Audit",
       )
       tabs.forEachIndexed { idx, label ->
@@ -99,6 +110,7 @@ fun AdminPanelScreen(
           selected = tabIndex == idx,
           onClick = { tabIndex = idx },
           shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
+          modifier = Modifier.testTag("admin_tab_${idx}"),
         ) { Text(label, maxLines = 1) }
       }
     }
@@ -287,11 +299,94 @@ fun AdminPanelScreen(
         modifier = Modifier.weight(1f),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        item {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(state.strings.departureSchedule, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+              }
+              Text(
+                "Admin sets morning & evening departure times per day of week. Changes sync across devices and never alter previously recorded lateness.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+        items((1..7).toList(), key = { "sched_day_$it" }) { dow ->
+          val morningEntity = state.departureSchedules.firstOrNull {
+            it.dayOfWeek == dow && it.session == DepartureSession.MORNING.code
+          }
+          val eveningEntity = state.departureSchedules.firstOrNull {
+            it.dayOfWeek == dow && it.session == DepartureSession.EVENING.code
+          }
+          val morningTime = morningEntity?.scheduledTime ?: "07:00"
+          val eveningTime = eveningEntity?.scheduledTime ?: "21:00"
+          val hasPending = (morningEntity?.syncState == SyncStates.PENDING) || (eveningEntity?.syncState == SyncStates.PENDING)
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  DepartureScheduleCalculator.dayName(dow, state.settings.language),
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.Bold,
+                )
+                if (hasPending) {
+                  Surface(shape = RoundedCornerShape(999.dp), color = AttendanceColors.late(dark).bg) {
+                    Text(
+                      "PENDING",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = AttendanceColors.late(dark).fg,
+                      fontWeight = FontWeight.Bold,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+              }
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                  onClick = { editingScheduleTarget = Triple(dow, DepartureSession.MORNING, morningTime) },
+                  enabled = onSaveDepartureSchedule != null,
+                  modifier = Modifier.weight(1f).testTag("schedule_edit_${dow}_morning"),
+                ) {
+                  Text("${state.strings.morningDeparture}: $morningTime", maxLines = 1)
+                }
+                OutlinedButton(
+                  onClick = { editingScheduleTarget = Triple(dow, DepartureSession.EVENING, eveningTime) },
+                  enabled = onSaveDepartureSchedule != null,
+                  modifier = Modifier.weight(1f).testTag("schedule_edit_${dow}_evening"),
+                ) {
+                  Text("${state.strings.eveningDeparture}: $eveningTime", maxLines = 1)
+                }
+              }
+            }
+          }
+        }
+      }
+
+      4 -> LazyColumn(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
         if (state.serverAuditLogs.isEmpty()) {
           item {
             EmptyStatePanel(
               title = "No server audit logs synced yet",
-              hint = "Every attendance creation, correction, deletion, conflict, approval, and student change is logged automatically on the server.",
+              hint = "Every attendance, departure, disruption, finalization, approval, and schedule change is logged automatically on the server.",
             )
           }
         } else {
@@ -302,7 +397,7 @@ fun AdminPanelScreen(
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
               modifier = Modifier.fillMaxWidth(),
             ) {
-              Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+              Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.SpaceBetween,
@@ -318,6 +413,38 @@ fun AdminPanelScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
                 }
+                if (log.recordType.isNotBlank() || log.syncedFromOffline) {
+                  Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (log.recordType.isNotBlank()) {
+                      Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Text(
+                          log.recordType.uppercase(),
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSecondaryContainer,
+                          fontWeight = FontWeight.SemiBold,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                      }
+                    }
+                    if (log.syncedFromOffline) {
+                      Surface(shape = RoundedCornerShape(999.dp), color = AttendanceColors.late(dark).bg) {
+                        Row(
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                          Icon(Icons.Default.Sync, contentDescription = null, tint = AttendanceColors.late(dark).fg, modifier = Modifier.size(12.dp))
+                          Text(
+                            state.strings.syncedFromOffline,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AttendanceColors.late(dark).fg,
+                            fontWeight = FontWeight.SemiBold,
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
                 if (log.studentName.isNotBlank()) {
                   val slot = if (log.shift > 0 && log.period > 0) " • S${log.shift} • Соати ${log.period}" else ""
                   Text("${log.studentName} (${log.date}$slot)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
@@ -327,6 +454,13 @@ fun AdminPanelScreen(
                     "Status: ${log.previousStatus.ifBlank { "UNMARKED" }} → ${log.newStatus.ifBlank { "DELETED" }}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
+                  )
+                }
+                if (log.recordedValues.isNotBlank()) {
+                  Text(
+                    "Values: ${log.recordedValues}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
                   )
                 }
                 if (log.actorName.isNotBlank()) {
@@ -421,6 +555,48 @@ fun AdminPanelScreen(
         ) { Text("Assign") }
       },
       dismissButton = { TextButton(onClick = { showAssignDialog = false }) { Text("Cancel") } },
+    )
+  }
+
+  editingScheduleTarget?.let { (dow, sess, currentTime) ->
+    var timeInput by remember(dow, sess, currentTime) { mutableStateOf(currentTime) }
+    val valid = DepartureScheduleCalculator.isValidTime(timeInput.trim())
+    AlertDialog(
+      onDismissRequest = { editingScheduleTarget = null },
+      title = {
+        Text("${DepartureScheduleCalculator.dayName(dow, state.settings.language)} — ${if (sess == DepartureSession.MORNING) state.strings.morningDeparture else state.strings.eveningDeparture}")
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Enter scheduled departure time in 24-hour format (HH:mm), e.g., 07:10 or 21:15. Previously recorded lateness will NOT change.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          OutlinedTextField(
+            value = timeInput,
+            onValueChange = { timeInput = it.take(5) },
+            label = { Text("Scheduled Time (HH:mm)") },
+            singleLine = true,
+            isError = timeInput.isNotBlank() && !valid,
+            supportingText = if (timeInput.isNotBlank() && !valid) { { Text("Format must be HH:mm (00:00–23:59)") } } else null,
+            modifier = Modifier.fillMaxWidth().testTag("schedule_time_input"),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onSaveDepartureSchedule?.invoke(dow, sess, timeInput.trim())
+            editingScheduleTarget = null
+          },
+          enabled = valid,
+          modifier = Modifier.testTag("schedule_save_button"),
+        ) { Text("Save Time") }
+      },
+      dismissButton = {
+        TextButton(onClick = { editingScheduleTarget = null }) { Text("Cancel") }
+      },
     )
   }
 }

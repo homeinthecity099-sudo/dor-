@@ -29,7 +29,11 @@ import com.example.data.CachedAssignmentEntity
 import com.example.data.CachedProfileEntity
 import com.example.data.CachedRoomEntity
 import com.example.data.CachedServerAuditEntity
+import androidx.core.content.FileProvider
 import com.example.data.DatabaseHealth
+import com.example.data.DepartureRecordEntity
+import com.example.data.DepartureScheduleEntity
+import com.example.data.DisruptionRecordEntity
 import com.example.data.SessionDateEntity
 import com.example.data.SettingsEntity
 import com.example.data.StudentEntity
@@ -41,13 +45,17 @@ import com.example.domain.AttendanceKey
 import com.example.domain.AttendanceStatus
 import com.example.domain.BackupPreview
 import com.example.domain.DateUtils
+import com.example.domain.DepartureSession
 import com.example.domain.ImportCandidate
 import com.example.domain.ImportPreviewResult
 import com.example.domain.StringsI18n
 import com.example.domain.UiStrings
 import com.example.io.BackupJsonCodec
+import com.example.io.PdfReportExporter
+import com.example.io.PdfReportRequest
 import com.example.io.SpreadsheetImporter
 import com.example.io.XlsxExporter
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -91,6 +99,9 @@ data class StudyPrepUiState(
   val authDialogOpenSignal: Long = 0L,
   val passwordReset: PasswordResetState = PasswordResetState(),
   val updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+  val departureSchedules: List<DepartureScheduleEntity> = emptyList(),
+  val departureRecords: List<DepartureRecordEntity> = emptyList(),
+  val disruptionRecords: List<DisruptionRecordEntity> = emptyList(),
 ) {
   val activeStudents: List<StudentEntity>
     get() = students.filter { !it.isArchived }
@@ -186,12 +197,20 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     AuthUiState(loading, err, success, forgot, signal)
   }
 
+  private val upgradeData = combine(
+    repository.departureSchedules,
+    repository.departureRecords,
+    repository.disruptionRecords,
+  ) { schedules, departures, disruptions ->
+    Triple(schedules, departures, disruptions)
+  }
+
   private val resetAndUndoData = combine(_passwordReset, repository.canUndo, _updateState) { reset, canUndo, updateState ->
     Triple(reset, canUndo, updateState)
   }
 
-  private val combinedAuthData = combine(authUiData, resetAndUndoData) { authUi, triple ->
-    CombinedAuthExtras(authUi, triple.first, triple.second, triple.third)
+  private val combinedAuthData = combine(authUiData, resetAndUndoData, upgradeData) { authUi, triple, upgrades ->
+    CombinedAuthExtras(authUi, triple.first, triple.second, triple.third, upgrades.first, upgrades.second, upgrades.third)
   }
 
   val uiState: StateFlow<StudyPrepUiState> = combine(baseData, metaData, cloudData, navData, combinedAuthData) { base, meta, cloud, nav, authPack ->
@@ -213,6 +232,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val pendingCount = base.students.count { it.syncState != SyncStates.SYNCED } +
       base.attendance.count { it.syncState != SyncStates.SYNCED } +
+      authPack.departureSchedules.count { it.syncState != SyncStates.SYNCED } +
+      authPack.departureRecords.count { it.syncState != SyncStates.SYNCED } +
+      authPack.disruptionRecords.count { it.syncState != SyncStates.SYNCED } +
       meta.pendingDeletionsCount
 
     val enrichedHealth = meta.health.copy(
@@ -253,6 +275,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       authDialogOpenSignal = authUi.dialogSignal,
       passwordReset = resetState,
       updateState = updateUiState,
+      departureSchedules = authPack.departureSchedules,
+      departureRecords = authPack.departureRecords,
+      disruptionRecords = authPack.disruptionRecords,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -728,10 +753,168 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   fun cycleMatrixCell(student: StudentEntity, date: String, period: Int) {
     val shift = _selectedShift.value
     val key = AttendanceKey(student.id, date, shift, period)
-    val current = AttendanceStatus.fromCode(uiState.value.attendanceMap[key]?.status)
+    val existing = uiState.value.attendanceMap[key]
+    if (existing?.isFinalized == true) {
+      emit("This record is finalized and locked.")
+      return
+    }
+    val current = AttendanceStatus.fromCode(existing?.status)
     val next = current.nextQuickCycle()
     val lateMins = if (next == AttendanceStatus.LATE) 5 else 0
     saveAttendance(student, date, shift, period, next, lateMinutes = lateMins)
+  }
+
+  fun finalizeAttendanceCell(student: StudentEntity, period: Int) {
+    val state = uiState.value
+    val curSession = sessionStore.getCurrent()
+    val actorId = curSession?.userId.orEmpty()
+    val actorName = curSession?.fullName?.ifBlank { curSession.email }.orEmpty()
+      .ifBlank { state.settings.teacherName }
+    viewModelScope.launch {
+      repository.finalizeAttendanceCell(
+        student = student,
+        date = state.selectedDate,
+        shift = state.selectedShift,
+        period = period,
+        actorId = actorId,
+        actorName = actorName,
+      )
+        .onSuccess {
+          emit("Record finalized & locked.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not finalize record.") }
+    }
+  }
+
+  // --- Admin Departure Schedules (Mon–Sun Morning/Evening) ---
+
+  fun saveDepartureSchedule(dayOfWeek: Int, session: DepartureSession, scheduledTime: String) {
+    val curSession = sessionStore.getCurrent()
+    if (curSession != null && (curSession.role != UserRole.ADMIN || !curSession.isActive)) {
+      emit("Only active Admins can change departure schedules.")
+      return
+    }
+    val actorName = curSession?.fullName?.ifBlank { curSession.email }.orEmpty()
+      .ifBlank { uiState.value.settings.teacherName }
+    viewModelScope.launch {
+      repository.saveDepartureSchedule(dayOfWeek, session, scheduledTime, actorName)
+        .onSuccess {
+          emit("Schedule updated to $scheduledTime. Existing records unchanged.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Failed to save schedule.") }
+    }
+  }
+
+  // --- Morning & Evening Dormitory Departure (Дермондагон) ---
+
+  fun recordDeparture(
+    student: StudentEntity,
+    date: String,
+    session: DepartureSession,
+    actualTime: String,
+    reason: String,
+    notes: String,
+    existingId: Long,
+    finalizeNow: Boolean,
+  ) {
+    val curSession = sessionStore.getCurrent()
+    val recorderId = curSession?.userId.orEmpty()
+    val recorderName = curSession?.fullName?.ifBlank { curSession.email }.orEmpty()
+      .ifBlank { uiState.value.settings.teacherName }
+    viewModelScope.launch {
+      repository.recordDeparture(
+        student = student,
+        date = date,
+        session = session,
+        actualTime = actualTime,
+        reason = reason,
+        notes = notes,
+        recordedById = recorderId,
+        recordedByName = recorderName,
+        existingId = existingId,
+        finalizeNow = finalizeNow,
+      )
+        .onSuccess { rec ->
+          val statusMsg = if (rec.lateMinutes > 0) "${rec.lateMinutes}m late" else "on time (0m)"
+          emit("Departure saved for ${student.fullName}: $statusMsg.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not save departure.") }
+    }
+  }
+
+  fun finalizeDepartureRecord(record: DepartureRecordEntity) {
+    viewModelScope.launch {
+      repository.finalizeDepartureRecord(record)
+        .onSuccess {
+          emit("Departure record finalized & locked.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not finalize departure.") }
+    }
+  }
+
+  fun deleteDepartureRecord(record: DepartureRecordEntity) {
+    viewModelScope.launch {
+      repository.deleteDepartureRecord(record)
+        .onSuccess { emit("Departure record deleted.") }
+        .onFailure { emit(it.message ?: "Could not delete departure.") }
+    }
+  }
+
+  // --- Study Preparation Disruption: X (Халал расондан) ---
+
+  fun recordDisruption(
+    student: StudentEntity,
+    period: Int,
+    reason: String,
+    notes: String = "",
+    finalizeNow: Boolean = false,
+  ) {
+    val state = uiState.value
+    val curSession = sessionStore.getCurrent()
+    val recorderId = curSession?.userId.orEmpty()
+    val recorderName = curSession?.fullName?.ifBlank { curSession.email }.orEmpty()
+      .ifBlank { state.settings.teacherName }
+    viewModelScope.launch {
+      repository.recordDisruption(
+        student = student,
+        date = state.selectedDate,
+        shift = state.selectedShift,
+        period = period,
+        reason = reason,
+        notes = notes,
+        recordedById = recorderId,
+        recordedByName = recorderName,
+        finalizeNow = finalizeNow,
+      )
+        .onSuccess {
+          emit("Recorded X (Халал расондан) for ${student.fullName}.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not record disruption.") }
+    }
+  }
+
+  fun finalizeDisruptionRecord(record: DisruptionRecordEntity) {
+    viewModelScope.launch {
+      repository.finalizeDisruptionRecord(record)
+        .onSuccess {
+          emit("Disruption record finalized & locked.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not finalize disruption.") }
+    }
+  }
+
+  fun deleteDisruptionRecord(record: DisruptionRecordEntity) {
+    viewModelScope.launch {
+      repository.deleteDisruptionRecord(record)
+        .onSuccess { emit("Disruption record deleted.") }
+        .onFailure { emit(it.message ?: "Could not delete disruption.") }
+    }
   }
 
   fun markAllPresent() {
@@ -968,12 +1151,78 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
               focusDate = state.selectedDate,
               startDate = startDate,
               endDate = endDate,
+              departures = state.departureRecords,
+              disruptions = state.disruptionRecords,
+              schedules = state.departureSchedules,
             )
           } ?: error("Could not open output file.")
         }
       }
-        .onSuccess { emit("Exported 7-sheet Excel workbook (.xlsx).") }
+        .onSuccess { emit("Exported 10-sheet Excel workbook (.xlsx).") }
         .onFailure { emit("Excel export failed: ${it.message}") }
+    }
+  }
+
+  fun exportPdfToUri(context: Context, uri: Uri, request: PdfReportRequest) {
+    val state = uiState.value
+    viewModelScope.launch {
+      withContext(Dispatchers.IO) {
+        runCatching {
+          context.contentResolver.openOutputStream(uri)?.use { os ->
+            PdfReportExporter.exportPdf(
+              outputStream = os,
+              request = request,
+              students = state.students,
+              attendance = state.attendance,
+              departures = state.departureRecords,
+              disruptions = state.disruptionRecords,
+              settings = state.settings,
+            )
+          } ?: error("Could not open output file.")
+        }
+      }
+        .onSuccess { emit("PDF report saved (${request.scope.label}).") }
+        .onFailure { emit("PDF export failed: ${it.message}") }
+    }
+  }
+
+  fun sharePdfReport(context: Context, request: PdfReportRequest) {
+    val state = uiState.value
+    viewModelScope.launch {
+      val result = withContext(Dispatchers.IO) {
+        runCatching {
+          val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+          val fileName = "StudyPrep_${request.scope.name.lowercase()}_${request.startDate}_to_${request.endDate}.pdf"
+          val outFile = File(exportsDir, fileName)
+          outFile.outputStream().use { os ->
+            PdfReportExporter.exportPdf(
+              outputStream = os,
+              request = request,
+              students = state.students,
+              attendance = state.attendance,
+              departures = state.departureRecords,
+              disruptions = state.disruptionRecords,
+              settings = state.settings,
+            )
+          }
+          val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+          uri to fileName
+        }
+      }
+      result
+        .onSuccess { (uri, name) ->
+          val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "Study Prep PDF: $name")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+          context.startActivity(
+            Intent.createChooser(sendIntent, "Share PDF report")
+              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          )
+        }
+        .onFailure { emit("PDF share failed: ${it.message}") }
     }
   }
 
@@ -1264,6 +1513,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     val resetState: PasswordResetState,
     val canUndo: Boolean,
     val updateState: AppUpdateUiState,
+    val departureSchedules: List<DepartureScheduleEntity>,
+    val departureRecords: List<DepartureRecordEntity>,
+    val disruptionRecords: List<DisruptionRecordEntity>,
   )
 }
 

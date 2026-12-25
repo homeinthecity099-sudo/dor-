@@ -462,4 +462,127 @@ object AttendanceCalculator {
       }.thenBy { it.student.fullName }.thenBy { it.shift }.thenBy { it.period }
     )
   }
+
+  /**
+   * Computes comprehensive per-student statistics combining attendance, study-prep lateness,
+   * morning & evening dormitory departure lateness, and independent disruption (X) counts.
+   */
+  fun calculateAdvancedStudentStats(
+    students: List<StudentEntity>,
+    attendance: List<AttendanceEntity>,
+    departures: List<com.example.data.DepartureRecordEntity>,
+    disruptions: List<com.example.data.DisruptionRecordEntity>,
+    settings: SettingsEntity,
+    startDate: String? = null,
+    endDate: String? = null,
+  ): List<StudentAdvancedStats> {
+    fun inRange(d: String): Boolean =
+      (startDate.isNullOrBlank() || d >= startDate) && (endDate.isNullOrBlank() || d <= endDate)
+
+    val attByStudent = attendance.filter { inRange(it.date) }.groupBy { it.studentId }
+    val depByStudent = departures.filter { inRange(it.date) }.groupBy { it.studentId }
+    val disByStudent = disruptions.filter { inRange(it.date) }.groupBy { it.studentId }
+
+    return students.map { student ->
+      var p = 0; var l = 0; var lMins = 0; var a = 0; var e = 0; var s = 0; var o = 0
+      for (r in attByStudent[student.id].orEmpty()) {
+        when (AttendanceStatus.fromCode(r.status)) {
+          AttendanceStatus.PRESENT -> p++
+          AttendanceStatus.LATE -> { l++; lMins += r.lateMinutes.coerceAtLeast(0) }
+          AttendanceStatus.ABSENT -> a++
+          AttendanceStatus.EXCUSED -> e++
+          AttendanceStatus.SICK -> s++
+          AttendanceStatus.LEAVE -> o++
+          AttendanceStatus.UNMARKED -> Unit
+        }
+      }
+      var morningLateCount = 0; var morningLateMins = 0
+      var eveningLateCount = 0; var eveningLateMins = 0
+      for (d in depByStudent[student.id].orEmpty()) {
+        if (d.session == DepartureSession.EVENING.code) {
+          if (d.lateMinutes > 0) eveningLateCount++
+          eveningLateMins += d.lateMinutes.coerceAtLeast(0)
+        } else {
+          if (d.lateMinutes > 0) morningLateCount++
+          morningLateMins += d.lateMinutes.coerceAtLeast(0)
+        }
+      }
+      val disCount = disByStudent[student.id].orEmpty().size
+      val marked = p + l + a + e + s + o
+      val standing = computeStanding(a, l + morningLateCount + eveningLateCount, lMins + morningLateMins + eveningLateMins, settings)
+
+      StudentAdvancedStats(
+        student = student,
+        presentCount = p,
+        latePrepCount = l,
+        latePrepMinutes = lMins,
+        absentCount = a,
+        excusedCount = e,
+        sickCount = s,
+        leaveCount = o,
+        totalMarkedPeriods = marked,
+        morningLateDepartures = morningLateCount,
+        morningLateMinutes = morningLateMins,
+        eveningLateDepartures = eveningLateCount,
+        eveningLateMinutes = eveningLateMins,
+        disruptionCount = disCount,
+        standing = standing,
+      )
+    }
+  }
+
+  fun calculateWeeklyMonthlyComparison(
+    anchorDate: String,
+    activeStudentIds: Set<Long>,
+    attendance: List<AttendanceEntity>,
+    departures: List<com.example.data.DepartureRecordEntity>,
+    disruptions: List<com.example.data.DisruptionRecordEntity>,
+  ): WeeklyMonthlyComparison {
+    val thisWeekRange = DateUtils.rangeFor(ReportRange.WEEKLY, anchorDate)
+    val lastWeekAnchor = DateUtils.addDays(thisWeekRange.first, -1)
+    val lastWeekRange = DateUtils.rangeFor(ReportRange.WEEKLY, lastWeekAnchor)
+
+    val thisMonthRange = DateUtils.rangeFor(ReportRange.MONTHLY, anchorDate)
+    val lastMonthAnchor = DateUtils.addDays(thisMonthRange.first, -1)
+    val lastMonthRange = DateUtils.rangeFor(ReportRange.MONTHLY, lastMonthAnchor)
+
+    fun snapshot(label: String, range: Pair<String, String>): PeriodComparisonSnapshot {
+      val (s, e) = range
+      val att = attendance.filter { it.studentId in activeStudentIds && it.date in s..e }
+      val dep = departures.filter { it.studentId in activeStudentIds && it.date in s..e }
+      val dis = disruptions.filter { it.studentId in activeStudentIds && it.date in s..e }
+      var p = 0; var l = 0; var a = 0; var marked = 0; var prepLateMins = 0
+      for (r in att) {
+        val st = AttendanceStatus.fromCode(r.status)
+        if (st == AttendanceStatus.UNMARKED) continue
+        marked++
+        when (st) {
+          AttendanceStatus.PRESENT -> p++
+          AttendanceStatus.LATE -> { l++; prepLateMins += r.lateMinutes.coerceAtLeast(0) }
+          AttendanceStatus.ABSENT -> a++
+          else -> Unit
+        }
+      }
+      val depLateCount = dep.count { it.lateMinutes > 0 }
+      val depLateMins = dep.sumOf { it.lateMinutes.coerceAtLeast(0) }
+      return PeriodComparisonSnapshot(
+        label = label,
+        startDate = s,
+        endDate = e,
+        attendancePercent = attendancePercentage(p, l, marked),
+        absences = a,
+        latePrepCount = l,
+        lateDepartures = depLateCount,
+        totalLateMinutes = prepLateMins + depLateMins,
+        disruptions = dis.size,
+      )
+    }
+
+    return WeeklyMonthlyComparison(
+      thisWeek = snapshot("This Week", thisWeekRange),
+      lastWeek = snapshot("Last Week", lastWeekRange),
+      thisMonth = snapshot("This Month", thisMonthRange),
+      lastMonth = snapshot("Last Month", lastMonthRange),
+    )
+  }
 }

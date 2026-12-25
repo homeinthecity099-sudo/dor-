@@ -88,6 +88,20 @@ fun ExcelMatrixScreen(
       .associateBy { it.student.id }
   }
 
+  val disruptionByStudent = remember(state.disruptionRecords, visibleDates, state.selectedShift) {
+    state.disruptionRecords
+      .filter { it.shift == state.selectedShift && it.date in visibleDates }
+      .groupingBy { it.studentId }
+      .eachCount()
+  }
+
+  val disruptionByCell = remember(state.disruptionRecords, visibleDates, state.selectedShift) {
+    state.disruptionRecords
+      .filter { it.shift == state.selectedShift && it.date in visibleDates }
+      .groupingBy { AttendanceKey(it.studentId, it.date, it.shift, it.period) }
+      .eachCount()
+  }
+
   Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     // Controls Bar
     Surface(
@@ -194,7 +208,7 @@ fun ExcelMatrixScreen(
                 }
               }
             }
-            listOf("P" to 34.dp, "A" to 34.dp, "L" to 34.dp, "Min" to 42.dp, "E" to 34.dp, "S" to 34.dp, "%" to 48.dp, "Risk" to 74.dp).forEach { (lbl, w) ->
+            listOf("P" to 34.dp, "A" to 34.dp, "L" to 34.dp, "Min" to 42.dp, "E" to 34.dp, "S" to 34.dp, "X" to 34.dp, "%" to 48.dp, "Risk" to 74.dp).forEach { (lbl, w) ->
               MatrixHeaderCell(lbl, w, headerFg)
             }
           }
@@ -249,24 +263,40 @@ fun ExcelMatrixScreen(
               ) {
                 visibleDates.forEach { d ->
                   for (p in 1..3) {
-                    val rec = state.attendanceMap[AttendanceKey(student.id, d, state.selectedShift, p)]
+                    val key = AttendanceKey(student.id, d, state.selectedShift, p)
+                    val rec = state.attendanceMap[key]
                     val st = AttendanceStatus.fromCode(rec?.status)
                     val palette = paletteForStatus(st)
+                    val cellDis = disruptionByCell[key] ?: 0
+                    val locked = rec?.isFinalized == true
                     Box(
                       modifier = Modifier
                         .width(36.dp)
                         .height(48.dp)
                         .background(palette.bg)
                         .border(0.5.dp, borderColor)
-                        .clickable { onCycleCell(student, d, p) },
+                        .clickable(enabled = !locked) { onCycleCell(student, d, p) },
                       contentAlignment = Alignment.Center,
                     ) {
-                      Text(
-                        text = if (st == AttendanceStatus.UNMARKED) "·" else st.code,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.fg,
-                      )
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                          text = if (st == AttendanceStatus.UNMARKED) "·" else st.code,
+                          style = MaterialTheme.typography.labelMedium,
+                          fontWeight = FontWeight.Bold,
+                          color = palette.fg,
+                        )
+                        if (cellDis > 0 || locked) {
+                          Text(
+                            text = buildString {
+                              if (cellDis > 0) append("X")
+                              if (locked) append("•")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (cellDis > 0) MaterialTheme.colorScheme.error else palette.fg,
+                          )
+                        }
+                      }
                     }
                   }
                 }
@@ -277,6 +307,7 @@ fun ExcelMatrixScreen(
                 MatrixStatCell("${summary?.totalLateMinutes ?: 0}", 42.dp, borderColor, MaterialTheme.colorScheme.onSurface)
                 MatrixStatCell("${summary?.excusedPeriods ?: 0}", 34.dp, borderColor, AttendanceColors.excused(dark).fg)
                 MatrixStatCell("${summary?.sickPeriods ?: 0}", 34.dp, borderColor, AttendanceColors.sick(dark).fg)
+                MatrixStatCell("${disruptionByStudent[student.id] ?: 0}", 34.dp, borderColor, MaterialTheme.colorScheme.error, bold = (disruptionByStudent[student.id] ?: 0) > 0)
                 val pctStr = if ((summary?.totalMarkedPeriods ?: 0) == 0) "—" else String.format(Locale.US, "%.0f%%", summary!!.attendancePercent)
                 MatrixStatCell(pctStr, 48.dp, borderColor, MaterialTheme.colorScheme.primary, bold = true)
                 val standing = summary?.standing ?: StandingLevel.NORMAL

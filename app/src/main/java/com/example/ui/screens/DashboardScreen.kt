@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.EventBusy
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.Percent
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PlaylistAddCheck
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -81,6 +84,13 @@ fun DashboardScreen(
     AttendanceCalculator.calculateAllStudentSummaries(state.activeStudents, state.attendance, state.settings)
       .filter { it.standing != StandingLevel.NORMAL }
       .sortedWith(compareByDescending<com.example.domain.StudentSummary> { it.standing.ordinal }.thenByDescending { it.absentPeriods }.thenByDescending { it.totalLateMinutes })
+  }
+  val activeIds = remember(state.students) { state.activeStudents.map { it.id }.toSet() }
+  val todayDeparturesLate = remember(state.departureRecords, state.selectedDate, activeIds) {
+    state.departureRecords.filter { it.date == state.selectedDate && it.studentId in activeIds && it.lateMinutes > 0 }
+  }
+  val todayDisruptions = remember(state.disruptionRecords, state.selectedDate, activeIds) {
+    state.disruptionRecords.filter { it.date == state.selectedDate && it.studentId in activeIds }
   }
 
   LazyColumn(
@@ -254,24 +264,64 @@ fun DashboardScreen(
             subLabel = "${stats.criticalStudents} ${strings.critical.lowercase()} • ${stats.attentionStudents} ${strings.attention.lowercase()}",
           )
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          KpiCard(
+            label = strings.navLateDepartures,
+            value = "${todayDeparturesLate.size}",
+            icon = Icons.Default.Schedule,
+            bg = if (todayDeparturesLate.isNotEmpty()) AttendanceColors.late(dark).bg else MaterialTheme.colorScheme.surface,
+            accent = AttendanceColors.late(dark).fg,
+            modifier = Modifier.weight(1f).clickable { onNavigate(AppDestination.LATE_DEPARTURES) },
+            subLabel = "${todayDeparturesLate.sumOf { it.lateMinutes }}m total",
+          )
+          KpiCard(
+            label = strings.disruptionShort,
+            value = "${todayDisruptions.size}",
+            icon = Icons.Default.Block,
+            bg = if (todayDisruptions.isNotEmpty()) AttendanceColors.absent(dark).bg else MaterialTheme.colorScheme.surface,
+            accent = AttendanceColors.absent(dark).fg,
+            modifier = Modifier.weight(1f).clickable { onNavigate(AppDestination.STATISTICS) },
+            subLabel = strings.disruptionTitle,
+          )
+        }
       }
     }
 
     // Secondary Shortcuts
     item {
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton(onClick = { onNavigate(AppDestination.ADMIN_OVERVIEW) }, modifier = Modifier.weight(1f).testTag("dash_admin_overview_button")) {
-          Text("Dorm Overview", maxLines = 1)
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          OutlinedButton(
+            onClick = { onNavigate(AppDestination.LATE_DEPARTURES) },
+            modifier = Modifier.weight(1f).testTag("dash_departures_button"),
+          ) {
+            Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(strings.navLateDepartures, maxLines = 1)
+          }
+          OutlinedButton(
+            onClick = { onNavigate(AppDestination.STATISTICS) },
+            modifier = Modifier.weight(1f).testTag("dash_statistics_button"),
+          ) {
+            Icon(Icons.Default.BarChart, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(strings.navStatistics, maxLines = 1)
+          }
         }
-        OutlinedButton(onClick = { onNavigate(AppDestination.EXCEL_MATRIX) }, modifier = Modifier.weight(1f)) {
-          Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(strings.navMatrix, maxLines = 1)
-        }
-        OutlinedButton(onClick = onCreateBackup, modifier = Modifier.weight(1f)) {
-          Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(4.dp))
-          Text("Backup", maxLines = 1)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          OutlinedButton(onClick = { onNavigate(AppDestination.ADMIN_OVERVIEW) }, modifier = Modifier.weight(1f).testTag("dash_admin_overview_button")) {
+            Text("Dorm Overview", maxLines = 1)
+          }
+          OutlinedButton(onClick = { onNavigate(AppDestination.EXCEL_MATRIX) }, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(strings.navMatrix, maxLines = 1)
+          }
+          OutlinedButton(onClick = onCreateBackup, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Backup", maxLines = 1)
+          }
         }
       }
     }
