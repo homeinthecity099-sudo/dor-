@@ -750,6 +750,7 @@ class StudyPrepTest {
     assertTrue(verifiedCalled)
 
     // 3. Tampered APK fails SHA-256 and deletes temp files
+    manager.cancelDownload(latest)
     responseMode = "tampered"
     val tamperedResult = manager.downloadAndVerifyApk(
       release = latest,

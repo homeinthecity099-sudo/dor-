@@ -3,6 +3,10 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +18,7 @@ import com.example.cloud.AppUpdateValidator
 import com.example.cloud.AuthRedirectParser
 import com.example.cloud.AuthRedirectPayload
 import com.example.cloud.InstallLaunchResult
+import com.example.cloud.SavedDownloadStatus
 import com.example.cloud.SessionStore
 import com.example.cloud.SignUpResult
 import com.example.cloud.SupabaseClient
@@ -56,7 +61,9 @@ import com.example.io.PdfReportRequest
 import com.example.io.SpreadsheetImporter
 import com.example.io.XlsxExporter
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -144,6 +151,48 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   private val _passwordReset = MutableStateFlow(PasswordResetState())
   private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
   private var autoUpdateCheckDone = false
+  private var updateDownloadJob: Job? = null
+  private var updateDialogVisible = true
+  private val updateConnectivityManager =
+    application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+  private var updateNetworkCallbackRegistered = false
+  private var lastUpdateNetworkHandle: Long? = null
+
+  private val updateNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+    override fun onAvailable(network: Network) {
+      val newHandle = network.networkHandle
+      val prevHandle = lastUpdateNetworkHandle
+      lastUpdateNetworkHandle = newHandle
+      if (prevHandle != null && prevHandle != newHandle) {
+        // Wi-Fi <-> Mobile data switch: drop stale pooled sockets so Range requests reconnect immediately
+        appUpdateManager.onNetworkChanged()
+      }
+      val metered = isCurrentNetworkMetered()
+      val cur = _updateState.value
+      if (cur is AppUpdateUiState.Downloading) {
+        _updateState.value = cur.copy(isMeteredNetwork = metered)
+      } else if (cur is AppUpdateUiState.Paused && cur.waitingForNetwork) {
+        autoResumeUpdateIfAllowed(cur.release)
+      } else if (cur is AppUpdateUiState.Error && cur.canAutoResumeOnNetwork && cur.release != null) {
+        autoResumeUpdateIfAllowed(cur.release)
+      }
+    }
+
+    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+      val metered = !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+      val cur = _updateState.value
+      if (cur is AppUpdateUiState.Downloading && cur.isMeteredNetwork != metered) {
+        _updateState.value = cur.copy(isMeteredNetwork = metered)
+      }
+    }
+
+    override fun onLost(network: Network) {
+      if (lastUpdateNetworkHandle == network.networkHandle) {
+        lastUpdateNetworkHandle = null
+      }
+      appUpdateManager.onNetworkChanged()
+    }
+  }
 
   private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 10)
   val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -286,6 +335,8 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   )
 
   init {
+    registerUpdateNetworkMonitor()
+    restorePersistedUpdateState()
     viewModelScope.launch {
       repository.ensureInitialized()
       syncManager.startMonitoring()
@@ -297,6 +348,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   override fun onCleared() {
+    unregisterUpdateNetworkMonitor()
+    updateDownloadJob?.cancel()
+    appUpdateManager.abortActiveCall()
     syncManager.stopMonitoring()
     super.onCleared()
   }
@@ -1321,11 +1375,21 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       appUpdateManager.fetchLatestRelease(session.accessToken)
         .onSuccess { latest ->
           if (AppUpdateValidator.isUpdateAvailable(installedCode, latest) && latest != null) {
-            _updateState.value = AppUpdateUiState.Available(
-              release = latest,
-              installedVersionCode = installedCode,
-              installedVersionName = installedName,
-            )
+            val savedBytes = appUpdateManager.getPartialBytes(latest)
+            val cur = _updateState.value
+            // Preserve an active paused/ready state for the same release if already restored
+            if (cur is AppUpdateUiState.Paused && cur.release.versionCode == latest.versionCode) {
+              if (userInitiated) _updateState.value = cur.copy(showDialog = true)
+            } else if (cur is AppUpdateUiState.ReadyToInstall && cur.release.versionCode == latest.versionCode) {
+              _updateState.value = cur
+            } else {
+              _updateState.value = AppUpdateUiState.Available(
+                release = latest,
+                installedVersionCode = installedCode,
+                installedVersionName = installedName,
+                resumeBytes = savedBytes,
+              )
+            }
           } else {
             _updateState.value = AppUpdateUiState.UpToDate(System.currentTimeMillis())
             if (userInitiated) {
@@ -1352,75 +1416,282 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   fun startUpdateDownload(release: AppReleaseInfo) {
     val currentState = _updateState.value
     if (currentState is AppUpdateUiState.Downloading || currentState is AppUpdateUiState.Verifying) {
+      if (currentState is AppUpdateUiState.Downloading && !currentState.showDialog) {
+        _updateState.value = currentState.copy(showDialog = true)
+      }
       return
     }
     val installedCode = BuildConfig.VERSION_CODE
     val installedName = BuildConfig.VERSION_NAME
+    updateDialogVisible = true
 
-    viewModelScope.launch {
+    updateDownloadJob?.cancel()
+    updateDownloadJob = viewModelScope.launch {
       val session = syncManager.getValidSession().getOrElse { err ->
+        val partialBytes = appUpdateManager.getPartialBytes(release)
         _updateState.value = AppUpdateUiState.Error(
           message = err.message ?: "Please sign in again to download the update.",
           release = release,
           installedVersionCode = installedCode,
           installedVersionName = installedName,
           showDialog = true,
+          bytesRead = partialBytes,
+          totalBytes = release.fileSizeBytes,
+          hasPartialFile = partialBytes > 0L,
         )
         return@launch
       }
+
+      val initialBytes = appUpdateManager.getPartialBytes(release)
+      val totalEst = release.fileSizeBytes
+      val metered = isCurrentNetworkMetered()
 
       _updateState.value = AppUpdateUiState.Downloading(
         release = release,
         installedVersionCode = installedCode,
         installedVersionName = installedName,
-        progress = 0f,
-        bytesRead = 0L,
-        totalBytes = release.fileSizeBytes,
+        progress = if (totalEst > 0L) (initialBytes.toFloat() / totalEst.toFloat()).coerceIn(0f, 1f) else 0f,
+        bytesRead = initialBytes,
+        totalBytes = totalEst,
+        statusMessage = if (initialBytes > 0L) {
+          "Resuming from ${AppUpdateValidator.formatBytesMb(initialBytes)}…"
+        } else {
+          "Connecting to private update server…"
+        },
+        showDialog = updateDialogVisible,
+        isMeteredNetwork = metered,
       )
 
-      appUpdateManager.downloadAndVerifyApk(
-        release = release,
-        accessToken = session.accessToken,
-        installedVersionCode = installedCode,
-        onProgress = { progress, bytesRead, totalBytes ->
-          _updateState.value = AppUpdateUiState.Downloading(
-            release = release,
-            installedVersionCode = installedCode,
-            installedVersionName = installedName,
-            progress = progress,
-            bytesRead = bytesRead,
-            totalBytes = totalBytes,
-          )
-        },
-        onVerifying = {
-          _updateState.value = AppUpdateUiState.Verifying(
-            release = release,
-            installedVersionCode = installedCode,
-            installedVersionName = installedName,
-          )
-        },
-      ).onSuccess { apkFile ->
-        val ready = AppUpdateUiState.ReadyToInstall(
+      try {
+        val result = appUpdateManager.downloadAndVerifyApkWithMetrics(
           release = release,
+          accessToken = session.accessToken,
+          installedVersionCode = installedCode,
+          onMetrics = { m ->
+            _updateState.value = AppUpdateUiState.Downloading(
+              release = release,
+              installedVersionCode = installedCode,
+              installedVersionName = installedName,
+              progress = m.progress,
+              bytesRead = m.bytesRead,
+              totalBytes = m.totalBytes,
+              speedBytesPerSec = m.speedBytesPerSec,
+              etaSeconds = m.etaSeconds,
+              retryAttempt = m.retryAttempt,
+              maxRetries = m.maxRetries,
+              statusMessage = m.statusMessage,
+              isRetrying = m.isRetrying,
+              showDialog = updateDialogVisible,
+              isMeteredNetwork = isCurrentNetworkMetered(),
+            )
+          },
+          onVerifying = {
+            _updateState.value = AppUpdateUiState.Verifying(
+              release = release,
+              installedVersionCode = installedCode,
+              installedVersionName = installedName,
+            )
+          },
+          tokenRefresher = {
+            syncManager.forceRefreshSession().map { it.accessToken }
+          },
+        )
+
+        result.onSuccess { apkFile ->
+          val ready = AppUpdateUiState.ReadyToInstall(
+            release = release,
+            installedVersionCode = installedCode,
+            installedVersionName = installedName,
+            apkFile = apkFile,
+            needsUnknownSourcesPermission = !appUpdateManager.canRequestPackageInstalls(),
+          )
+          _updateState.value = ready
+          if (!ready.needsUnknownSourcesPermission) {
+            installReadyUpdate(ready)
+          }
+        }.onFailure { err ->
+          val partialBytes = appUpdateManager.getPartialBytes(release)
+          val isRetryExhausted = err is AppUpdateManager.RetryExhaustedException
+          val isNetworkLike = isRetryExhausted ||
+            (err is java.io.IOException &&
+              err !is AppUpdateManager.StorageSpaceException &&
+              err !is AppUpdateManager.AuthExpiredException)
+          if (isRetryExhausted) {
+            val total = if (release.fileSizeBytes > 0L) release.fileSizeBytes else err.totalBytes
+            _updateState.value = AppUpdateUiState.Paused(
+              release = release,
+              installedVersionCode = installedCode,
+              installedVersionName = installedName,
+              progress = if (total > 0L) (partialBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f,
+              bytesRead = partialBytes,
+              totalBytes = total,
+              waitingForNetwork = true,
+              message = err.message ?: "Connection interrupted. Download will resume automatically when internet returns.",
+              showDialog = updateDialogVisible,
+            )
+          } else {
+            _updateState.value = AppUpdateUiState.Error(
+              message = err.message ?: "Failed to download and verify the update APK.",
+              release = release,
+              installedVersionCode = installedCode,
+              installedVersionName = installedName,
+              showDialog = true,
+              bytesRead = partialBytes,
+              totalBytes = release.fileSizeBytes,
+              hasPartialFile = partialBytes > 0L,
+              canAutoResumeOnNetwork = isNetworkLike && partialBytes > 0L,
+            )
+          }
+        }
+      } catch (_: CancellationException) {
+        // Handled explicitly by pauseUpdateDownload / cancelUpdateDownload
+      }
+    }
+  }
+
+  fun pauseUpdateDownload() {
+    val cur = _updateState.value
+    val release = when (cur) {
+      is AppUpdateUiState.Downloading -> cur.release
+      else -> return
+    }
+    val total = maxOf(cur.totalBytes, release.fileSizeBytes)
+    updateDownloadJob?.cancel()
+    updateDownloadJob = null
+    appUpdateManager.abortActiveCall()
+    val saved = appUpdateManager.markPaused(
+      release = release,
+      expectedTotalBytes = total,
+      userPaused = true,
+      message = "Paused by user. Progress saved.",
+      waitingForNetwork = false,
+    )
+    val bytes = saved?.bytesDownloaded ?: cur.bytesRead
+    _updateState.value = AppUpdateUiState.Paused(
+      release = release,
+      installedVersionCode = cur.installedVersionCode,
+      installedVersionName = cur.installedVersionName,
+      progress = if (total > 0L) (bytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else cur.progress,
+      bytesRead = bytes,
+      totalBytes = total,
+      waitingForNetwork = false,
+      message = "Progress safely saved. Tap Resume anytime to continue.",
+      showDialog = updateDialogVisible,
+    )
+    emit("Update paused at ${AppUpdateValidator.formatBytesMb(bytes)}.")
+  }
+
+  fun resumeUpdateDownload(release: AppReleaseInfo) {
+    startUpdateDownload(release)
+  }
+
+  fun cancelUpdateDownload(release: AppReleaseInfo? = null) {
+    updateDownloadJob?.cancel()
+    updateDownloadJob = null
+    appUpdateManager.cancelDownload(release)
+    updateDialogVisible = true
+    _updateState.value = AppUpdateUiState.Idle
+    emit("Update download cancelled.")
+  }
+
+  fun hideUpdateDialog() {
+    updateDialogVisible = false
+    when (val cur = _updateState.value) {
+      is AppUpdateUiState.Downloading -> _updateState.value = cur.copy(showDialog = false)
+      is AppUpdateUiState.Paused -> _updateState.value = cur.copy(showDialog = false)
+      is AppUpdateUiState.Error -> _updateState.value = cur.copy(showDialog = false)
+      else -> Unit
+    }
+  }
+
+  fun showUpdateDialog() {
+    updateDialogVisible = true
+    when (val cur = _updateState.value) {
+      is AppUpdateUiState.Downloading -> _updateState.value = cur.copy(showDialog = true)
+      is AppUpdateUiState.Paused -> _updateState.value = cur.copy(showDialog = true)
+      is AppUpdateUiState.Error -> _updateState.value = cur.copy(showDialog = true)
+      else -> Unit
+    }
+  }
+
+  private fun autoResumeUpdateIfAllowed(release: AppReleaseInfo) {
+    val saved = appUpdateManager.restorePersistedState(BuildConfig.VERSION_CODE)
+    if (saved != null && saved.userPaused) return
+    if (sessionStore.getCurrent() == null) return
+    if (updateDownloadJob?.isActive == true) return
+    viewModelScope.launch {
+      startUpdateDownload(release)
+    }
+  }
+
+  private fun restorePersistedUpdateState() {
+    val installedCode = BuildConfig.VERSION_CODE
+    val installedName = BuildConfig.VERSION_NAME
+    val saved = appUpdateManager.restorePersistedState(installedCode) ?: return
+    val total = maxOf(saved.expectedTotalBytes, saved.release.fileSizeBytes)
+    val bytes = saved.bytesDownloaded
+    when (saved.status) {
+      SavedDownloadStatus.READY -> {
+        val apkFile = appUpdateManager.getReadyApkFile(saved.release) ?: return
+        _updateState.value = AppUpdateUiState.ReadyToInstall(
+          release = saved.release,
           installedVersionCode = installedCode,
           installedVersionName = installedName,
           apkFile = apkFile,
           needsUnknownSourcesPermission = !appUpdateManager.canRequestPackageInstalls(),
         )
-        _updateState.value = ready
-        if (!ready.needsUnknownSourcesPermission) {
-          installReadyUpdate(ready)
+      }
+      SavedDownloadStatus.WAITING_FOR_NETWORK,
+      SavedDownloadStatus.PAUSED,
+      SavedDownloadStatus.DOWNLOADING,
+      SavedDownloadStatus.ERROR,
+      -> {
+        if (bytes > 0L) {
+          _updateState.value = AppUpdateUiState.Paused(
+            release = saved.release,
+            installedVersionCode = installedCode,
+            installedVersionName = installedName,
+            progress = if (total > 0L) (bytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f,
+            bytesRead = bytes,
+            totalBytes = total,
+            waitingForNetwork = saved.status == SavedDownloadStatus.WAITING_FOR_NETWORK && !saved.userPaused,
+            message = saved.lastError.ifBlank {
+              "Saved progress restored (${AppUpdateValidator.formatBytesMb(bytes)}). Tap Resume to continue."
+            },
+            showDialog = false, // Non-intrusive on cold start; resume from Settings or auto-resume
+          )
         }
-      }.onFailure { err ->
-        _updateState.value = AppUpdateUiState.Error(
-          message = err.message ?: "Failed to download and verify the update APK.",
-          release = release,
-          installedVersionCode = installedCode,
-          installedVersionName = installedName,
-          showDialog = true,
-        )
       }
     }
+  }
+
+  private fun registerUpdateNetworkMonitor() {
+    if (updateNetworkCallbackRegistered) return
+    val cm = updateConnectivityManager ?: return
+    runCatching {
+      lastUpdateNetworkHandle = cm.activeNetwork?.networkHandle
+      val req = NetworkRequest.Builder()
+        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        .build()
+      cm.registerNetworkCallback(req, updateNetworkCallback)
+      updateNetworkCallbackRegistered = true
+    }
+  }
+
+  private fun unregisterUpdateNetworkMonitor() {
+    if (!updateNetworkCallbackRegistered) return
+    val cm = updateConnectivityManager ?: return
+    runCatching {
+      cm.unregisterNetworkCallback(updateNetworkCallback)
+      updateNetworkCallbackRegistered = false
+    }
+  }
+
+  private fun isCurrentNetworkMetered(): Boolean {
+    val cm = updateConnectivityManager ?: return false
+    val active = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(active) ?: return false
+    return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
   }
 
   fun installReadyUpdate(ready: AppUpdateUiState.ReadyToInstall) {
@@ -1458,6 +1729,8 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       is AppUpdateUiState.Available,
       is AppUpdateUiState.ReadyToInstall,
       -> _updateState.value = AppUpdateUiState.Idle
+      is AppUpdateUiState.Paused -> _updateState.value = current.copy(showDialog = false)
+      is AppUpdateUiState.Downloading -> _updateState.value = current.copy(showDialog = false)
       is AppUpdateUiState.Error -> _updateState.value = current.copy(showDialog = false)
       else -> Unit
     }

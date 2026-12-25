@@ -51,6 +51,10 @@ fun SettingsScreen(
   onSaveSettings: (SettingsEntity) -> Unit,
   onSelectBackupFolder: () -> Unit,
   onCheckForUpdates: () -> Unit,
+  onPauseUpdateDownload: () -> Unit = {},
+  onResumeUpdateDownload: (com.example.cloud.AppReleaseInfo) -> Unit = {},
+  onCancelUpdateDownload: (com.example.cloud.AppReleaseInfo?) -> Unit = {},
+  onShowUpdateDialog: () -> Unit = {},
 ) {
   val strings = state.strings
   val s = state.settings
@@ -194,12 +198,45 @@ fun SettingsScreen(
     item {
       val updateState = state.updateState
       val isChecking = updateState is AppUpdateUiState.Checking
+      val isDownloading = updateState is AppUpdateUiState.Downloading
+      val isPaused = updateState is AppUpdateUiState.Paused
+      val isVerifying = updateState is AppUpdateUiState.Verifying
+      val validator = com.example.cloud.AppUpdateValidator
       val statusText = when (updateState) {
         AppUpdateUiState.Idle -> "Check for new signed versions published for this school."
         AppUpdateUiState.Checking -> "Checking Supabase for a newer version…"
         is AppUpdateUiState.UpToDate -> "You are on the latest version."
-        is AppUpdateUiState.Available -> "Update available: v${updateState.release.versionName} (${updateState.release.versionCode})"
-        is AppUpdateUiState.Downloading -> "Downloading v${updateState.release.versionName} (${(updateState.progress * 100f).toInt()}%)…"
+        is AppUpdateUiState.Available -> if (updateState.resumeBytes > 0L) {
+          "Update v${updateState.release.versionName} (${validator.formatBytesMb(updateState.resumeBytes)} saved) ready to resume."
+        } else {
+          "Update available: v${updateState.release.versionName} (${updateState.release.versionCode})"
+        }
+        is AppUpdateUiState.Downloading -> {
+          val pct = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+          val size = if (updateState.totalBytes > 0L) {
+            "${validator.formatBytesMb(updateState.bytesRead)} / ${validator.formatBytesMb(updateState.totalBytes)}"
+          } else {
+            validator.formatBytesMb(updateState.bytesRead)
+          }
+          if (updateState.isRetrying) {
+            "Retrying (${updateState.retryAttempt}/${updateState.maxRetries}) at $size ($pct%)…"
+          } else {
+            "Downloading v${updateState.release.versionName}: $size ($pct%) • ${validator.formatSpeed(updateState.speedBytesPerSec)} • ${validator.formatEta(updateState.etaSeconds)}"
+          }
+        }
+        is AppUpdateUiState.Paused -> {
+          val pct = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+          val size = if (updateState.totalBytes > 0L) {
+            "${validator.formatBytesMb(updateState.bytesRead)} / ${validator.formatBytesMb(updateState.totalBytes)}"
+          } else {
+            validator.formatBytesMb(updateState.bytesRead)
+          }
+          if (updateState.waitingForNetwork) {
+            "Waiting for internet — $size ($pct%) saved. Will auto-resume when connected."
+          } else {
+            "Paused — $size ($pct%) saved."
+          }
+        }
         is AppUpdateUiState.Verifying -> "Verifying APK checksum and signing certificate…"
         is AppUpdateUiState.ReadyToInstall -> "Verified update v${updateState.release.versionName} is ready to install."
         is AppUpdateUiState.Error -> updateState.message
@@ -218,18 +255,67 @@ fun SettingsScreen(
             MaterialTheme.colorScheme.onSurfaceVariant
           },
         )
-        OutlinedButton(
-          onClick = onCheckForUpdates,
-          enabled = !isChecking && updateState !is AppUpdateUiState.Downloading && updateState !is AppUpdateUiState.Verifying,
-          modifier = Modifier.heightIn(min = 48.dp).testTag("settings_check_updates_button"),
+        if (isDownloading) {
+          val progress = (updateState as AppUpdateUiState.Downloading).progress.coerceIn(0f, 1f)
+          androidx.compose.material3.LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth(),
+          )
+        } else if (isPaused) {
+          val progress = (updateState as AppUpdateUiState.Paused).progress.coerceIn(0f, 1f)
+          androidx.compose.material3.LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.fillMaxWidth(),
         ) {
-          if (isChecking) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-          } else {
-            Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+          when {
+            isDownloading -> {
+              OutlinedButton(
+                onClick = onPauseUpdateDownload,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("settings_pause_update_button"),
+              ) { Text("Pause") }
+              OutlinedButton(
+                onClick = onShowUpdateDialog,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("settings_show_update_button"),
+              ) { Text("Details") }
+            }
+            isPaused -> {
+              val paused = updateState as AppUpdateUiState.Paused
+              Button(
+                onClick = { onResumeUpdateDownload(paused.release) },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("settings_resume_update_button"),
+              ) { Text("Resume") }
+              OutlinedButton(
+                onClick = { onCancelUpdateDownload(paused.release) },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("settings_cancel_update_button"),
+              ) { Text("Cancel") }
+            }
+            updateState is AppUpdateUiState.ReadyToInstall -> {
+              Button(
+                onClick = onShowUpdateDialog,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("settings_install_update_button"),
+              ) { Text("Install") }
+            }
+            else -> {
+              OutlinedButton(
+                onClick = onCheckForUpdates,
+                enabled = !isChecking && !isVerifying,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("settings_check_updates_button"),
+              ) {
+                if (isChecking) {
+                  CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                  Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(if (isChecking) "Checking…" else "Check for Updates")
+              }
+            }
           }
-          Spacer(Modifier.width(8.dp))
-          Text(if (isChecking) "Checking…" else "Check for Updates")
         }
       }
     }

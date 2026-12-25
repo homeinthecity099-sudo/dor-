@@ -472,6 +472,10 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onSaveSettings = viewModel::saveSettings,
                 onSelectBackupFolder = { selectBackupFolderLauncher.launch(null) },
                 onCheckForUpdates = { viewModel.checkForUpdates(userInitiated = true) },
+                onPauseUpdateDownload = viewModel::pauseUpdateDownload,
+                onResumeUpdateDownload = viewModel::resumeUpdateDownload,
+                onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                onShowUpdateDialog = viewModel::showUpdateDialog,
               )
               AppDestination.RESET_PASSWORD -> ResetPasswordScreen(
                 resetState = state.passwordReset,
@@ -570,6 +574,10 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
       UpdateDialog(
         updateState = state.updateState,
         onStartDownload = viewModel::startUpdateDownload,
+        onPauseDownload = viewModel::pauseUpdateDownload,
+        onResumeDownload = viewModel::resumeUpdateDownload,
+        onCancelDownload = viewModel::cancelUpdateDownload,
+        onHideDialog = viewModel::hideUpdateDialog,
         onInstallApk = viewModel::installReadyUpdate,
         onOpenUnknownSourcesSettings = {
           val intent = viewModel.getUnknownSourcesSettingsIntent()

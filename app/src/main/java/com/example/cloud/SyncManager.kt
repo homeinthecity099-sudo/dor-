@@ -101,6 +101,12 @@ class SyncManager(
       .onSuccess { refreshed -> sessionStore.save(refreshed) }
   }
 
+  suspend fun forceRefreshSession(): Result<UserSession> {
+    val current = sessionStore.getCurrent() ?: return Result.failure(IllegalStateException("Not signed in."))
+    return supabase.refreshSession(current.refreshToken, current)
+      .onSuccess { refreshed -> sessionStore.save(refreshed) }
+  }
+
   suspend fun syncNow(): Result<String> = syncMutex.withLock {
     if (!SupabaseConfig.isConfigured) {
       val msg = "Add SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets to enable cloud sync."
