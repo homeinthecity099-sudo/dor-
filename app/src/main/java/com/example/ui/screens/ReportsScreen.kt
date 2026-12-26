@@ -48,14 +48,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.domain.AttendanceCalculator
+import com.example.domain.BehaviorClassification
 import com.example.domain.DateUtils
 import com.example.domain.GroupBreakdown
+import com.example.domain.InstantSearch
 import com.example.domain.ReportRange
 import com.example.io.PdfReportRequest
 import com.example.io.PdfReportScope
 import com.example.io.PrintHelper
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.InstantSearchBar
 import com.example.ui.components.StandingBadge
 import com.example.ui.theme.AttendanceColors
 import com.example.ui.theme.LocalIsDarkTheme
@@ -67,6 +70,7 @@ fun ReportsScreen(
   onExportExcel: (startDate: String, endDate: String) -> Unit,
   onExportPdf: ((PdfReportRequest) -> Unit)? = null,
   onSharePdf: ((PdfReportRequest) -> Unit)? = null,
+  onOpenStudentProfile: (Long) -> Unit = {},
 ) {
   val strings = state.strings
   val context = LocalContext.current
@@ -83,6 +87,7 @@ fun ReportsScreen(
     mutableStateOf(state.allDates.lastOrNull { it != state.selectedDate } ?: DateUtils.addDays(state.selectedDate, -1))
   }
   var selectedStudentId by remember(state.activeStudents) { mutableStateOf(state.activeStudents.firstOrNull()?.id) }
+  var studentQuery by remember { mutableStateOf("") }
 
   val (startDate, endDate, rangeLabel) = remember(rangeMode, state.selectedDate, customStart, customEnd) {
     when (rangeMode) {
@@ -260,6 +265,24 @@ fun ReportsScreen(
             Text("Share PDF")
           }
         }
+        if (onExportPdf != null) {
+          OutlinedButton(
+            onClick = { onExportPdf(PdfReportRequest(PdfReportScope.BEHAVIOR, startDate, endDate)) },
+            modifier = Modifier.testTag("reports_export_behavior_pdf"),
+          ) {
+            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Behavior PDF")
+          }
+          OutlinedButton(
+            onClick = { onExportPdf(PdfReportRequest(PdfReportScope.EDUCATOR_ACTIVITY, startDate, endDate)) },
+            modifier = Modifier.testTag("reports_export_educator_pdf"),
+          ) {
+            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Educators PDF")
+          }
+        }
         OutlinedButton(
           onClick = {
             val headers = listOf("Group", "Students", "Marked", "Present", "Late", "Absent", "Late Min", "Attendance %", "Absence %")
@@ -286,6 +309,14 @@ fun ReportsScreen(
           Text(strings.printReport)
         }
       }
+    }
+
+    item {
+      Text(
+        "Privacy: Parent phone numbers are excluded from all Excel (.xlsx), PDF, and printed reports.",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
 
     // Overall Metrics Card
@@ -377,21 +408,40 @@ fun ReportsScreen(
     // Individual Student History Lookup
     if (state.activeStudents.isNotEmpty()) {
       item {
-        val selectedStudent = state.activeStudents.firstOrNull { it.id == selectedStudentId } ?: state.activeStudents.first()
+        val matchingStudents = remember(state.activeStudents, studentQuery) {
+          state.activeStudents.filter { InstantSearch.matchesStudent(it, studentQuery) }
+        }
+        val selectedStudent = matchingStudents.firstOrNull { it.id == selectedStudentId }
+          ?: matchingStudents.firstOrNull()
+          ?: state.activeStudents.first()
         val summary = AttendanceCalculator.calculateStudentSummary(
           selectedStudent,
           state.attendance.filter { it.studentId == selectedStudent.id },
           state.settings,
         )
+        val beh = state.behaviorRecords.filter { !it.isVoided && it.studentId == selectedStudent.id }
+        val posBeh = beh.count { it.classification == BehaviorClassification.POSITIVE.name }
+        val negBeh = beh.count { it.classification == BehaviorClassification.NEGATIVE.name }
         Surface(
           shape = RoundedCornerShape(14.dp),
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         ) {
           Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Individual Student Summary", style = MaterialTheme.typography.titleMedium)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+              Text("Individual Student Summary", style = MaterialTheme.typography.titleMedium)
+              OutlinedButton(onClick = { onOpenStudentProfile(selectedStudent.id) }) {
+                Text("Open Profile")
+              }
+            }
+            InstantSearchBar(
+              query = studentQuery,
+              onQueryChange = { studentQuery = it },
+              placeholder = "Search student by name, Cyrillic, Latin, or ID...",
+              testTag = "reports_student_search",
+            )
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-              state.activeStudents.forEach { st ->
+              matchingStudents.take(25).forEach { st ->
                 FilterChip(
                   selected = st.id == selectedStudent.id,
                   onClick = { selectedStudentId = st.id },
@@ -400,10 +450,10 @@ fun ReportsScreen(
               }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-              Column {
+              Column(modifier = Modifier.weight(1f)) {
                 Text("${selectedStudent.fullName} (${selectedStudent.studentCode})", style = MaterialTheme.typography.titleSmall)
                 Text(
-                  "P:${summary.presentPeriods} L:${summary.latePeriods} (${summary.totalLateMinutes}m) A:${summary.absentPeriods} E:${summary.excusedPeriods} S:${summary.sickPeriods} O:${summary.leavePeriods}",
+                  "P:${summary.presentPeriods} L:${summary.latePeriods} (${summary.totalLateMinutes}m) A:${summary.absentPeriods} • Beh +$posBeh/-$negBeh",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

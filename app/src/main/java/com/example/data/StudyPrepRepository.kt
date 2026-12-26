@@ -9,12 +9,16 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.room.withTransaction
+import com.example.domain.AlertEvaluator
 import com.example.domain.AttendanceStatus
+import com.example.domain.BehaviorClassification
 import com.example.domain.DateUtils
 import com.example.domain.DepartureScheduleCalculator
 import com.example.domain.DepartureSession
 import com.example.domain.ImportCandidate
+import com.example.domain.PhoneValidator
 import com.example.domain.UndoSnapshot
+import com.example.domain.V4Defaults
 import com.example.io.BackupJsonCodec
 import com.example.io.XlsxExporter
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +47,11 @@ class StudyPrepRepository(
   private val departureScheduleDao = database.departureScheduleDao()
   private val departureRecordDao = database.departureRecordDao()
   private val disruptionRecordDao = database.disruptionRecordDao()
+  private val behaviorCategoryDao = database.behaviorCategoryDao()
+  private val behaviorRecordDao = database.behaviorRecordDao()
+  private val leaveRecordDao = database.leaveRecordDao()
+  private val alertRuleDao = database.alertRuleDao()
+  private val adminNotificationDao = database.adminNotificationDao()
 
   val students: Flow<List<StudentEntity>> = studentDao.observeAll()
   val attendance: Flow<List<AttendanceEntity>> = attendanceDao.observeAll()
@@ -58,6 +67,12 @@ class StudyPrepRepository(
   val departureSchedules: Flow<List<DepartureScheduleEntity>> = departureScheduleDao.observeAll()
   val departureRecords: Flow<List<DepartureRecordEntity>> = departureRecordDao.observeAll()
   val disruptionRecords: Flow<List<DisruptionRecordEntity>> = disruptionRecordDao.observeAll()
+  val behaviorCategories: Flow<List<BehaviorCategoryEntity>> = behaviorCategoryDao.observeAll()
+  val behaviorRecords: Flow<List<BehaviorRecordEntity>> = behaviorRecordDao.observeAll()
+  val leaveRecords: Flow<List<LeaveRecordEntity>> = leaveRecordDao.observeAll()
+  val alertRules: Flow<List<AlertRuleEntity>> = alertRuleDao.observeAll()
+  val adminNotifications: Flow<List<AdminNotificationEntity>> = adminNotificationDao.observeAll()
+  val unreadNotificationsCount: Flow<Int> = adminNotificationDao.observeUnreadCount()
 
   private val backupDir: File = File(context.applicationContext.filesDir, "backups").apply { mkdirs() }
 
@@ -84,6 +99,10 @@ class StudyPrepRepository(
       sessionDateDao.insertIgnore(SessionDateEntity(date = DateUtils.today()))
       // Seed default Mon–Sun morning/evening departure schedules ONLY where missing
       departureScheduleDao.insertAllIgnore(DepartureScheduleCalculator.defaultSchedules())
+      // Seed default 6 negative + 6 positive behavior categories ONLY where missing
+      behaviorCategoryDao.insertAllIgnore(V4Defaults.defaultBehaviorCategories())
+      // Seed default 5 automatic alert rules ONLY where missing
+      alertRuleDao.insertAllIgnore(V4Defaults.defaultAlertRules())
       checkAndRunDailyBackup()
     }
   }
@@ -680,6 +699,8 @@ class StudyPrepRepository(
             departures = departureRecordDao.getAllOnce(),
             disruptions = disruptionRecordDao.getAllOnce(),
             schedules = departureScheduleDao.getAllOnce(),
+            behaviorRecords = behaviorRecordDao.getAllOnce(),
+            leaveRecords = leaveRecordDao.getAllOnce(),
           )
         }
         val uri = FileProvider.getUriForFile(
@@ -806,6 +827,7 @@ class StudyPrepRepository(
     session: DepartureSession,
     scheduledTime: String,
     updatedByName: String,
+    isEnabled: Boolean = true,
   ): Result<DepartureScheduleEntity> {
     val cleanTime = scheduledTime.trim()
     if (!DepartureScheduleCalculator.isValidTime(cleanTime)) {
@@ -825,18 +847,64 @@ class StudyPrepRepository(
         updatedByName = updatedByName,
         remoteId = existing?.remoteId,
         syncState = SyncStates.PENDING,
+        isEnabled = isEnabled,
       )
       departureScheduleDao.upsert(entity)
       auditLogDao.insert(
         AuditLogEntity(
           date = DateUtils.today(),
           action = "DEPARTURE_SCHEDULE_UPDATED",
-          previousStatus = existing?.scheduledTime.orEmpty(),
-          newStatus = cleanTime,
+          previousStatus = "${existing?.scheduledTime.orEmpty()} (${if (existing?.isEnabled != false) "on" else "off"})",
+          newStatus = "$cleanTime (${if (isEnabled) "on" else "off"})",
           detail = "${DepartureScheduleCalculator.dayName(dayOfWeek)} ${session.code} -> $cleanTime",
         )
       )
       entity
+    }
+  }
+
+  suspend fun applyDepartureScheduleToDays(
+    daysOfWeek: List<Int>,
+    session: DepartureSession,
+    scheduledTime: String,
+    isEnabled: Boolean,
+    updatedByName: String,
+  ): Result<Int> {
+    val cleanTime = scheduledTime.trim()
+    if (!DepartureScheduleCalculator.isValidTime(cleanTime)) {
+      return Result.failure(IllegalArgumentException("Use 24-hour time format HH:mm (e.g., 07:10)."))
+    }
+    val validDays = daysOfWeek.filter { it in 1..7 }.distinct()
+    if (validDays.isEmpty()) {
+      return Result.failure(IllegalArgumentException("Select at least one day."))
+    }
+    return runWriteTransaction {
+      val now = System.currentTimeMillis()
+      for (day in validDays) {
+        val existing = departureScheduleDao.getForDayAndSession(day, session.code)
+        departureScheduleDao.upsert(
+          DepartureScheduleEntity(
+            id = DepartureScheduleCalculator.scheduleId(day, session),
+            dayOfWeek = day,
+            session = session.code,
+            scheduledTime = cleanTime,
+            updatedAt = now,
+            updatedByName = updatedByName,
+            remoteId = existing?.remoteId,
+            syncState = SyncStates.PENDING,
+            isEnabled = isEnabled,
+          )
+        )
+      }
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = DateUtils.today(),
+          action = "DEPARTURE_SCHEDULE_BULK_UPDATED",
+          newStatus = "$cleanTime (${if (isEnabled) "on" else "off"})",
+          detail = "${session.code} applied to days ${validDays.joinToString(",")}",
+        )
+      )
+      validDays.size
     }
   }
 
@@ -852,7 +920,7 @@ class StudyPrepRepository(
     recordedById: String = "",
     recordedByName: String = "",
     existingId: Long = 0L,
-    finalizeNow: Boolean = false,
+    finalizeNow: Boolean = true,
   ): Result<DepartureRecordEntity> {
     val cleanActual = actualTime.trim()
     if (!DateUtils.isValidDate(date)) {
@@ -865,6 +933,13 @@ class StudyPrepRepository(
       val existing = if (existingId > 0L) departureRecordDao.getById(existingId) else null
       if (existing?.isFinalized == true) {
         error("This departure record is finalized and cannot be edited or deleted.")
+      }
+      // Enforce NO duplicate departure records for same (studentId, date, session)
+      if (existing == null) {
+        val dup = departureRecordDao.getByStudentDateSession(student.id, date, session.code)
+        if (dup != null) {
+          error("${student.fullName} is already recorded for ${session.code.lowercase()} departure on $date.")
+        }
       }
       // Snapshot scheduled time at initial creation so future schedule edits NEVER alter history!
       val scheduledSnapshot = existing?.scheduledTime ?: run {
@@ -1036,4 +1111,355 @@ class StudyPrepRepository(
       )
     }
   }
+
+  // --- Parent Contacts (Admin-only edit, never exported in general reports) ---
+
+  suspend fun updateStudentParentContacts(
+    studentId: Long,
+    fatherName: String,
+    fatherPhone: String,
+    motherName: String,
+    motherPhone: String,
+    emergencyContactName: String,
+    emergencyContactPhone: String,
+    emergencyContactRelation: String,
+    isAdmin: Boolean,
+  ): Result<Unit> {
+    if (!isAdmin) {
+      return Result.failure(SecurityException("Only administrators can edit parent contact information."))
+    }
+    if (!PhoneValidator.isValid(fatherPhone) ||
+      !PhoneValidator.isValid(motherPhone) ||
+      !PhoneValidator.isValid(emergencyContactPhone)
+    ) {
+      return Result.failure(IllegalArgumentException("Enter valid phone numbers (e.g., +992901234567)."))
+    }
+    return runWriteTransaction {
+      val now = System.currentTimeMillis()
+      studentDao.updateParentContacts(
+        id = studentId,
+        fatherName = fatherName.trim(),
+        fatherPhone = PhoneValidator.normalize(fatherPhone),
+        motherName = motherName.trim(),
+        motherPhone = PhoneValidator.normalize(motherPhone),
+        emergencyContactName = emergencyContactName.trim(),
+        emergencyContactPhone = PhoneValidator.normalize(emergencyContactPhone),
+        emergencyContactRelation = emergencyContactRelation.trim(),
+        updatedAt = now,
+      )
+      // Audit log intentionally omits phone numbers to prevent PII leakage
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = DateUtils.today(),
+          studentId = studentId,
+          action = "PARENT_CONTACTS_UPDATED",
+          detail = "Emergency/parent contact metadata updated by Admin",
+        )
+      )
+    }
+  }
+
+  // --- Student Behavior Journal (Дафтари рафтор) ---
+
+  suspend fun saveBehaviorCategory(
+    category: BehaviorCategoryEntity,
+    isAdmin: Boolean,
+  ): Result<BehaviorCategoryEntity> {
+    if (!isAdmin) {
+      return Result.failure(SecurityException("Only administrators can manage behavior categories."))
+    }
+    if (category.nameEn.isBlank() && category.nameTj.isBlank()) {
+      return Result.failure(IllegalArgumentException("Category name is required."))
+    }
+    return runWriteTransaction {
+      val clean = category.copy(
+        id = category.id.ifBlank { "custom_${UUID.randomUUID().toString().take(8)}" },
+        code = category.code.trim().uppercase().ifBlank { "CAT_${System.currentTimeMillis() % 10000}" },
+        nameEn = category.nameEn.trim().ifBlank { category.nameTj.trim() },
+        nameTj = category.nameTj.trim().ifBlank { category.nameEn.trim() },
+        classification = BehaviorClassification.fromCode(category.classification).code,
+        syncState = SyncStates.PENDING,
+        updatedAt = System.currentTimeMillis(),
+      )
+      behaviorCategoryDao.upsert(clean)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = DateUtils.today(),
+          action = "BEHAVIOR_CATEGORY_SAVED",
+          newStatus = if (clean.isEnabled) "ENABLED" else "DISABLED",
+          detail = "${clean.classification}: ${clean.nameTj}",
+        )
+      )
+      clean
+    }
+  }
+
+  suspend fun recordBehavior(
+    student: StudentEntity,
+    category: BehaviorCategoryEntity,
+    date: String,
+    incidentTime: String,
+    notes: String = "",
+    recordedById: String = "",
+    recordedByName: String = "",
+  ): Result<BehaviorRecordEntity> {
+    if (!DateUtils.isValidDate(date)) {
+      return Result.failure(IllegalArgumentException("Invalid date format (YYYY-MM-DD)."))
+    }
+    val cleanTime = incidentTime.trim().ifBlank { DateUtils.currentHhMmDushanbe() }
+    if (!DepartureScheduleCalculator.isValidTime(cleanTime)) {
+      return Result.failure(IllegalArgumentException("Use 24-hour time format HH:mm."))
+    }
+    return runWriteTransaction {
+      val now = System.currentTimeMillis()
+      val labelSnapshot = category.nameTj.ifBlank { category.nameEn }
+      val record = BehaviorRecordEntity(
+        clientRecordId = UUID.randomUUID().toString(),
+        studentId = student.id,
+        categoryId = category.id,
+        categoryLabel = labelSnapshot,
+        classification = BehaviorClassification.fromCode(category.classification).code,
+        date = date,
+        incidentTime = cleanTime,
+        notes = notes.trim(),
+        recordedById = recordedById,
+        recordedByName = recordedByName,
+        recordedAtLocal = now,
+        isFinalized = true, // Teachers cannot edit/delete finalized behavior records
+        syncState = SyncStates.PENDING,
+        updatedAt = now,
+      )
+      val id = behaviorRecordDao.upsert(record)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = date,
+          studentId = student.id,
+          studentName = student.fullName,
+          action = "BEHAVIOR_RECORDED",
+          newStatus = record.classification,
+          detail = "$labelSnapshot @ $cleanTime ${notes.trim()}".trim(),
+        )
+      )
+      record.copy(id = id)
+    }
+  }
+
+  suspend fun adminVoidBehaviorRecord(
+    recordId: Long,
+    reason: String,
+    adminName: String,
+    isAdmin: Boolean,
+  ): Result<Unit> {
+    if (!isAdmin) {
+      return Result.failure(SecurityException("Only administrators can void behavior records."))
+    }
+    if (reason.trim().length < 3) {
+      return Result.failure(IllegalArgumentException("Please enter a reason for voiding this record."))
+    }
+    return runWriteTransaction {
+      val current = behaviorRecordDao.getById(recordId) ?: error("Behavior record not found.")
+      val now = System.currentTimeMillis()
+      behaviorRecordDao.voidRecord(recordId, reason.trim(), adminName, now, now)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = current.date,
+          studentId = current.studentId,
+          action = "BEHAVIOR_VOIDED",
+          previousStatus = current.categoryLabel,
+          newStatus = "VOIDED",
+          detail = "Reason: ${reason.trim()} (by $adminName)",
+        )
+      )
+    }
+  }
+
+  suspend fun adminAddBehaviorCorrection(
+    recordId: Long,
+    correctionNotes: String,
+    adminName: String,
+    isAdmin: Boolean,
+  ): Result<Unit> {
+    if (!isAdmin) {
+      return Result.failure(SecurityException("Only administrators can add documented corrections."))
+    }
+    if (correctionNotes.trim().length < 3) {
+      return Result.failure(IllegalArgumentException("Correction note cannot be empty."))
+    }
+    return runWriteTransaction {
+      val current = behaviorRecordDao.getById(recordId) ?: error("Behavior record not found.")
+      val now = System.currentTimeMillis()
+      val merged = if (current.correctionNotes.isBlank()) {
+        correctionNotes.trim()
+      } else {
+        "${current.correctionNotes}\n• ${correctionNotes.trim()}"
+      }
+      behaviorRecordDao.addCorrection(recordId, merged, adminName, now, now)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = current.date,
+          studentId = current.studentId,
+          action = "BEHAVIOR_CORRECTED",
+          previousStatus = current.categoryLabel,
+          newStatus = "CORRECTED",
+          detail = "${correctionNotes.trim()} (by $adminName)",
+        )
+      )
+    }
+  }
+
+  // --- Student Leave Recording (On Leave status tracking) ---
+
+  suspend fun recordLeave(
+    student: StudentEntity,
+    startDate: String,
+    expectedReturnDate: String,
+    reason: String = "",
+    recordedById: String = "",
+    recordedByName: String = "",
+  ): Result<LeaveRecordEntity> {
+    if (!DateUtils.isValidDate(startDate) || !DateUtils.isValidDate(expectedReturnDate)) {
+      return Result.failure(IllegalArgumentException("Use valid YYYY-MM-DD dates."))
+    }
+    if (expectedReturnDate < startDate) {
+      return Result.failure(IllegalArgumentException("Expected return date cannot be before start date."))
+    }
+    return runWriteTransaction {
+      val now = System.currentTimeMillis()
+      val entity = LeaveRecordEntity(
+        clientRecordId = UUID.randomUUID().toString(),
+        studentId = student.id,
+        startDate = startDate,
+        expectedReturnDate = expectedReturnDate,
+        reason = reason.trim(),
+        recordedById = recordedById,
+        recordedByName = recordedByName,
+        recordedAtLocal = now,
+        syncState = SyncStates.PENDING,
+        updatedAt = now,
+      )
+      val id = leaveRecordDao.upsert(entity)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = startDate,
+          studentId = student.id,
+          studentName = student.fullName,
+          action = "LEAVE_RECORDED",
+          newStatus = "LEAVE",
+          detail = "$startDate -> $expectedReturnDate ${reason.trim()}".trim(),
+        )
+      )
+      entity.copy(id = id)
+    }
+  }
+
+  suspend fun markLeaveReturned(leaveId: Long, actualReturnDate: String): Result<Unit> {
+    if (!DateUtils.isValidDate(actualReturnDate)) {
+      return Result.failure(IllegalArgumentException("Use valid YYYY-MM-DD return date."))
+    }
+    return runWriteTransaction {
+      val current = leaveRecordDao.getById(leaveId) ?: error("Leave record not found.")
+      leaveRecordDao.markReturned(leaveId, actualReturnDate, System.currentTimeMillis())
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = actualReturnDate,
+          studentId = current.studentId,
+          action = "LEAVE_RETURNED",
+          newStatus = "RETURNED",
+          detail = "Returned on $actualReturnDate",
+        )
+      )
+    }
+  }
+
+  // --- Alert Rules & Automatic Admin Notifications (Огоҳиҳо) ---
+
+  suspend fun saveAlertRule(rule: AlertRuleEntity, isAdmin: Boolean): Result<AlertRuleEntity> {
+    if (!isAdmin) {
+      return Result.failure(SecurityException("Only administrators can configure alert rules."))
+    }
+    if (rule.threshold < 1) {
+      return Result.failure(IllegalArgumentException("Threshold must be at least 1."))
+    }
+    return runWriteTransaction {
+      val updated = rule.copy(
+        syncState = SyncStates.PENDING,
+        updatedAt = System.currentTimeMillis(),
+      )
+      alertRuleDao.upsert(updated)
+      auditLogDao.insert(
+        AuditLogEntity(
+          date = DateUtils.today(),
+          action = "ALERT_RULE_UPDATED",
+          newStatus = if (updated.isEnabled) "ON" else "OFF",
+          detail = "${updated.title}: >=${updated.threshold} (${updated.period})",
+        )
+      )
+      updated
+    }
+  }
+
+  suspend fun evaluateAlertsNow(anchorDate: String = DateUtils.today()): List<AdminNotificationEntity> {
+    return withContext(Dispatchers.IO) {
+      val rules = alertRuleDao.getAllOnce()
+      val students = studentDao.getAllOnce()
+      val attendance = attendanceDao.getAllOnce()
+      val departures = departureRecordDao.getAllOnce()
+      val disruptions = disruptionRecordDao.getAllOnce()
+      val behaviors = behaviorRecordDao.getAllOnce()
+
+      val candidates = AlertEvaluator.evaluateAlerts(
+        anchorDate = anchorDate,
+        rules = rules,
+        students = students,
+        attendance = attendance,
+        departures = departures,
+        disruptions = disruptions,
+        behaviors = behaviors,
+      )
+      val newlyInserted = mutableListOf<AdminNotificationEntity>()
+      for (candidate in candidates) {
+        val insertedId = adminNotificationDao.insertIgnore(candidate)
+        if (insertedId > 0L) {
+          newlyInserted.add(candidate.copy(id = insertedId))
+        }
+      }
+      newlyInserted
+    }
+  }
+
+  suspend fun setNotificationRead(id: Long, isRead: Boolean) {
+    withContext(Dispatchers.IO) {
+      adminNotificationDao.setRead(id, isRead)
+    }
+  }
+
+  suspend fun markAllNotificationsRead() {
+    withContext(Dispatchers.IO) {
+      adminNotificationDao.markAllRead()
+    }
+  }
+
+  /**
+   * Clears cached sensitive student/profile/notification data on sign-out or account switch
+   * ONLY when there are no unsynced local mutations that would be lost.
+   * Returns true if cache was wiped, or false if pending local edits were preserved safely.
+   */
+  suspend fun clearCachedAccountDataSafely(): Boolean = withContext(Dispatchers.IO) {
+    val hasPending = studentDao.getPendingSync().isNotEmpty() ||
+      attendanceDao.getPendingSync().isNotEmpty() ||
+      departureRecordDao.getPendingSync().isNotEmpty() ||
+      disruptionRecordDao.getPendingSync().isNotEmpty() ||
+      behaviorRecordDao.getPendingSync().isNotEmpty() ||
+      leaveRecordDao.getPendingSync().isNotEmpty()
+
+    database.cachedProfileDao().clearAll()
+    database.cachedAssignmentDao().clearAll()
+    database.cachedRoomDao().clearAll()
+    database.cachedServerAuditDao().clearAll()
+    if (!hasPending) {
+      adminNotificationDao.deleteAll()
+    }
+    !hasPending
+  }
 }
+

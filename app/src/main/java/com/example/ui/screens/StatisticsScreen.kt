@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,10 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -45,20 +43,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.AttendanceCalculator
+import com.example.domain.BehaviorClassification
 import com.example.domain.DateUtils
+import com.example.domain.EducatorActivityCalculator
 import com.example.domain.InstantSearch
 import com.example.domain.PeriodComparisonSnapshot
 import com.example.domain.ReportRange
 import com.example.domain.StudentAdvancedStats
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.InstantSearchBar
 import com.example.ui.components.StandingBadge
 import com.example.ui.theme.AttendanceColors
+import com.example.ui.theme.DormColors
 import com.example.ui.theme.LocalIsDarkTheme
 import java.util.Locale
 
 @Composable
-fun StatisticsScreen(state: StudyPrepUiState) {
+fun StatisticsScreen(
+  state: StudyPrepUiState,
+  onOpenStudentProfile: (Long) -> Unit = {},
+) {
   val strings = state.strings
   val dark = LocalIsDarkTheme.current
 
@@ -66,27 +71,54 @@ fun StatisticsScreen(state: StudyPrepUiState) {
   var filterClass by remember { mutableStateOf<String?>(null) }
   var filterRoom by remember { mutableStateOf<String?>(null) }
   var filterGroup by remember { mutableStateOf<String?>(null) }
-  var rangeMode by remember { mutableIntStateOf(0) } // 0=All, 1=Week, 2=Month, 3=Custom
+  var filterEducatorId by remember { mutableStateOf<String?>(null) }
+  var rangeMode by remember { mutableIntStateOf(0) } // 0=All, 1=Day, 2=Week, 3=Month, 4=Custom
   var customStart by remember { mutableStateOf(DateUtils.addDays(state.selectedDate, -30)) }
   var customEnd by remember { mutableStateOf(state.selectedDate) }
-  var sortTab by remember { mutableIntStateOf(0) } // 0=Absences, 1=LateMin, 2=Departures, 3=Disruptions
+  var sortTab by remember { mutableIntStateOf(0) } // 0=Absences, 1=LateMin, 2=DepLate, 3=X, 4=PosBeh, 5=NegBeh
 
   val (activeStart, activeEnd) = remember(rangeMode, state.selectedDate, customStart, customEnd) {
     when (rangeMode) {
-      1 -> DateUtils.rangeFor(ReportRange.WEEKLY, state.selectedDate)
-      2 -> DateUtils.rangeFor(ReportRange.MONTHLY, state.selectedDate)
-      3 -> (customStart.takeIf(DateUtils::isValidDate) ?: "") to (customEnd.takeIf(DateUtils::isValidDate) ?: "")
+      1 -> state.selectedDate to state.selectedDate
+      2 -> DateUtils.rangeFor(ReportRange.WEEKLY, state.selectedDate)
+      3 -> DateUtils.rangeFor(ReportRange.MONTHLY, state.selectedDate)
+      4 -> (customStart.takeIf(DateUtils::isValidDate) ?: "") to (customEnd.takeIf(DateUtils::isValidDate) ?: "")
       else -> "" to ""
     }
   }
 
-  val filteredStudents = remember(state.activeStudents, searchQuery, filterClass, filterRoom, filterGroup) {
+  val filteredStudents = remember(state.activeStudents, state.assignments, searchQuery, filterClass, filterRoom, filterGroup, filterEducatorId) {
+    val educatorAssigned = filterEducatorId?.let { edId ->
+      state.assignments.filter { it.teacherId == edId }
+    }
     state.activeStudents.filter { st ->
       val matchCls = filterClass == null || st.gradeClass == filterClass
       val matchRoom = filterRoom == null || st.room == filterRoom
       val matchGrp = filterGroup == null || st.groupName == filterGroup
-      matchCls && matchRoom && matchGrp && InstantSearch.matchesStudent(st, searchQuery)
+      val matchEdu = educatorAssigned == null || educatorAssigned.any { a ->
+        (!a.studentRemoteId.isNullOrBlank() && a.studentRemoteId == st.remoteId) ||
+          (a.gradeClass.isNotBlank() && a.gradeClass == st.gradeClass) ||
+          (a.groupName.isNotBlank() && a.groupName == st.groupName) ||
+          (a.room.isNotBlank() && a.room == st.room)
+      }
+      matchCls && matchRoom && matchGrp && matchEdu && InstantSearch.matchesStudent(st, searchQuery)
     }
+  }
+
+  val rangedBehavior = remember(state.behaviorRecords, activeStart, activeEnd) {
+    state.behaviorRecords.filter { b ->
+      !b.isVoided &&
+        (activeStart.isBlank() || b.date >= activeStart) &&
+        (activeEnd.isBlank() || b.date <= activeEnd)
+    }
+  }
+  val posBehByStudent = remember(rangedBehavior) {
+    rangedBehavior.filter { it.classification == BehaviorClassification.POSITIVE.name }
+      .groupingBy { it.studentId }.eachCount()
+  }
+  val negBehByStudent = remember(rangedBehavior) {
+    rangedBehavior.filter { it.classification == BehaviorClassification.NEGATIVE.name }
+      .groupingBy { it.studentId }.eachCount()
   }
 
   val advancedStats = remember(
@@ -116,12 +148,14 @@ fun StatisticsScreen(state: StudyPrepUiState) {
     )
   }
 
-  val sortedStats = remember(advancedStats, sortTab) {
+  val sortedStats = remember(advancedStats, sortTab, posBehByStudent, negBehByStudent) {
     when (sortTab) {
       0 -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { it.absentCount }.thenByDescending { it.totalAllLateMinutes })
       1 -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { it.totalAllLateMinutes }.thenByDescending { it.absentCount })
       2 -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { it.totalLateDepartures }.thenByDescending { it.totalDepartureLateMinutes })
-      else -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { it.disruptionCount }.thenByDescending { it.absentCount })
+      3 -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { it.disruptionCount }.thenByDescending { it.absentCount })
+      4 -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { posBehByStudent[it.student.id] ?: 0 }.thenByDescending { it.attendancePercent })
+      else -> advancedStats.sortedWith(compareByDescending<StudentAdvancedStats> { negBehByStudent[it.student.id] ?: 0 }.thenByDescending { it.disruptionCount })
     }
   }
 
@@ -130,7 +164,8 @@ fun StatisticsScreen(state: StudyPrepUiState) {
   val totalMorningDep = advancedStats.sumOf { it.morningLateDepartures }
   val totalEveningDep = advancedStats.sumOf { it.eveningLateDepartures }
   val totalDisruptions = advancedStats.sumOf { it.disruptionCount }
-  val totalExcused = advancedStats.sumOf { it.excusedCount }
+  val totalPosBeh = filteredStudents.sumOf { posBehByStudent[it.id] ?: 0 }
+  val totalNegBeh = filteredStudents.sumOf { negBehByStudent[it.id] ?: 0 }
   val totalAllLateMin = advancedStats.sumOf { it.totalAllLateMinutes }
 
   LazyColumn(
@@ -141,16 +176,14 @@ fun StatisticsScreen(state: StudyPrepUiState) {
     // Search & Date Range Controls
     item {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-          value = searchQuery,
-          onValueChange = { searchQuery = it },
-          placeholder = { Text("Search student, ID, class, group, room...") },
-          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("stats_search_input"),
+        InstantSearchBar(
+          query = searchQuery,
+          onQueryChange = { searchQuery = it },
+          placeholder = "Search student, ID, class, group, room...",
+          testTag = "stats_search_input",
         )
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-          val labels = listOf(strings.all, strings.weekly, strings.monthly, strings.customRange)
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+          val labels = listOf(strings.all, strings.daily, strings.weekly, strings.monthly, strings.customRange)
           labels.forEachIndexed { idx, lbl ->
             SegmentedButton(
               selected = rangeMode == idx,
@@ -159,7 +192,7 @@ fun StatisticsScreen(state: StudyPrepUiState) {
             ) { Text(lbl, maxLines = 1) }
           }
         }
-        if (rangeMode == 3) {
+        if (rangeMode == 4) {
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               value = customStart,
@@ -202,6 +235,13 @@ fun StatisticsScreen(state: StudyPrepUiState) {
               label = { Text("${strings.group}: $gp") },
             )
           }
+          state.profiles.filter { it.isActive }.forEach { ed ->
+            FilterChip(
+              selected = filterEducatorId == ed.id,
+              onClick = { filterEducatorId = if (filterEducatorId == ed.id) null else ed.id },
+              label = { Text("Edu: ${ed.fullName.ifBlank { ed.email }}", maxLines = 1) },
+            )
+          }
         }
       }
     }
@@ -210,18 +250,20 @@ fun StatisticsScreen(state: StudyPrepUiState) {
     item {
       val absentColor = AttendanceColors.absent(dark).fg
       val lateColor = AttendanceColors.late(dark).fg
-      val excusedColor = AttendanceColors.excused(dark).fg
       val morningColor = Color(0xFF0284C7)
       val eveningColor = Color(0xFF7C3AED)
       val disColor = Color(0xFFDC2626)
+      val posColor = DormColors.positiveGreen
+      val negColor = DormColors.negativeRed
 
       val bars = listOf(
         Triple("Absent", totalAbsences, absentColor),
-        Triple("Prep Late", totalLatePrep, lateColor),
-        Triple("AM Dep", totalMorningDep, morningColor),
-        Triple("PM Dep", totalEveningDep, eveningColor),
-        Triple("Excused", totalExcused, excusedColor),
-        Triple("X Disr.", totalDisruptions, disColor),
+        Triple("Prep L", totalLatePrep, lateColor),
+        Triple("AM", totalMorningDep, morningColor),
+        Triple("PM", totalEveningDep, eveningColor),
+        Triple("X", totalDisruptions, disColor),
+        Triple("Beh+", totalPosBeh, posColor),
+        Triple("Beh-", totalNegBeh, negColor),
       )
 
       Surface(
@@ -296,18 +338,71 @@ fun StatisticsScreen(state: StudyPrepUiState) {
       }
     }
 
+    // Educator Activity Comparison
+    if (state.profiles.isNotEmpty()) {
+      item {
+        val eduRows = remember(state.selectedDate, state.selectedShift, state.profiles, state.assignments, state.activeStudents, state.attendance) {
+          EducatorActivityCalculator.compute(
+            date = state.selectedDate,
+            shift = state.selectedShift,
+            profiles = state.profiles,
+            assignments = state.assignments,
+            students = state.activeStudents,
+            attendance = state.attendance,
+          )
+        }
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = MaterialTheme.colorScheme.surface,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              "Educator Activity (${state.selectedDate} • S${state.selectedShift})",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+            )
+            eduRows.forEach { r ->
+              val statusLabel = when (r.status) {
+                com.example.domain.EducatorStatus.COMPLETED -> "Анҷом дод"
+                com.example.domain.EducatorStatus.IN_PROGRESS -> "Дар ҳоли иҷро"
+                com.example.domain.EducatorStatus.NOT_STARTED -> "Ҳанӯз оғоз накардааст"
+                com.example.domain.EducatorStatus.NO_DATA -> "Маълумоти нав дастрас нест"
+              }
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(r.fullName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(
+                  "${r.markedCount}/${r.assignedCount} • $statusLabel",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Ranking Tabs
     item {
       Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Student Rankings (${sortedStats.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-          val tabs = listOf("Absences", "Late Min", "Dep. Late", "X Disr.")
+        Row(
+          modifier = Modifier.horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          val tabs = listOf("Absences", "Late Min", "Dep. Late", "X Disr.", "Pos Beh +", "Neg Beh -")
           tabs.forEachIndexed { idx, lbl ->
-            SegmentedButton(
+            FilterChip(
               selected = sortTab == idx,
               onClick = { sortTab = idx },
-              shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
-            ) { Text(lbl, maxLines = 1) }
+              label = { Text(lbl, maxLines = 1) },
+            )
           }
         }
       }
@@ -322,11 +417,16 @@ fun StatisticsScreen(state: StudyPrepUiState) {
       }
     } else {
       itemsIndexed(sortedStats, key = { _, s -> s.student.id }) { idx, st ->
+        val posBeh = posBehByStudent[st.student.id] ?: 0
+        val negBeh = negBehByStudent[st.student.id] ?: 0
         Surface(
           shape = RoundedCornerShape(12.dp),
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenStudentProfile(st.student.id) }
+            .testTag("stats_student_${st.student.id}"),
         ) {
           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
@@ -360,7 +460,7 @@ fun StatisticsScreen(state: StudyPrepUiState) {
               StandingBadge(st.standing, strings)
             }
             Text(
-              "Att: ${String.format(Locale.US, "%.0f%%", st.attendancePercent)} • A:${st.absentCount} • E:${st.excusedCount} • PrepL:${st.latePrepCount} (${st.latePrepMinutes}m) • DepAM:${st.morningLateDepartures} DepPM:${st.eveningLateDepartures} (${st.totalDepartureLateMinutes}m) • X:${st.disruptionCount}",
+              "Att: ${String.format(Locale.US, "%.0f%%", st.attendancePercent)} • A:${st.absentCount} • PrepL:${st.latePrepCount} (${st.latePrepMinutes}m) • DepAM:${st.morningLateDepartures} DepPM:${st.eveningLateDepartures} (${st.totalDepartureLateMinutes}m) • X:${st.disruptionCount} • Beh +$posBeh/-$negBeh",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

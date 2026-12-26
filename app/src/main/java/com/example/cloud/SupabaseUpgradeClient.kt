@@ -59,13 +59,28 @@ class SupabaseUpgradeClient(private val client: SupabaseClient) {
   suspend fun fetchDepartureSchedules(accessToken: String): Result<List<DepartureScheduleEntity>> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val req = Request.Builder()
-          .url("${client.baseUrl()}/rest/v1/departure_schedules?select=id,day_of_week,session,scheduled_time,updated_by_name,updated_at&order=day_of_week.asc")
+        val v4Req = Request.Builder()
+          .url("${client.baseUrl()}/rest/v1/departure_schedules?select=id,day_of_week,session,scheduled_time,is_enabled,updated_by_name,updated_at&order=day_of_week.asc")
           .header("apikey", client.key())
           .header("Authorization", "Bearer $accessToken")
           .get()
           .build()
-        val arr = client.execArr(req)
+        val arr = try {
+          client.execArr(v4Req)
+        } catch (e: Exception) {
+          val msg = e.message.orEmpty()
+          if (msg.contains("is_enabled", ignoreCase = true) || msg.contains("column", ignoreCase = true)) {
+            val req = Request.Builder()
+              .url("${client.baseUrl()}/rest/v1/departure_schedules?select=id,day_of_week,session,scheduled_time,updated_by_name,updated_at&order=day_of_week.asc")
+              .header("apikey", client.key())
+              .header("Authorization", "Bearer $accessToken")
+              .get()
+              .build()
+            client.execArr(req)
+          } else {
+            throw e
+          }
+        }
         (0 until arr.length()).mapNotNull { i ->
           val o = arr.optJSONObject(i) ?: return@mapNotNull null
           val dow = o.optInt("day_of_week", 1)
@@ -79,6 +94,7 @@ class SupabaseUpgradeClient(private val client: SupabaseClient) {
             updatedByName = o.optString("updated_by_name"),
             remoteId = o.optString("id"),
             syncState = SyncStates.SYNCED,
+            isEnabled = o.optBoolean("is_enabled", true),
           )
         }
       }
@@ -89,18 +105,39 @@ class SupabaseUpgradeClient(private val client: SupabaseClient) {
     schedule: DepartureScheduleEntity,
   ): Result<DepartureScheduleEntity> = withContext(Dispatchers.IO) {
     runCatching {
-      val payload = JSONObject()
+      val v4Payload = JSONObject()
         .put("p_day_of_week", schedule.dayOfWeek)
         .put("p_session", schedule.session)
         .put("p_scheduled_time", schedule.scheduledTime)
-      val req = Request.Builder()
-        .url("${client.baseUrl()}/rest/v1/rpc/upsert_departure_schedule")
-        .header("apikey", client.key())
-        .header("Authorization", "Bearer $accessToken")
-        .header("Content-Type", "application/json")
-        .post(payload.toString().toRequestBody(client.jsonMediaType()))
-        .build()
-      val o = client.execObj(req)
+        .put("p_is_enabled", schedule.isEnabled)
+      val o = try {
+        val req = Request.Builder()
+          .url("${client.baseUrl()}/rest/v1/rpc/upsert_departure_schedule")
+          .header("apikey", client.key())
+          .header("Authorization", "Bearer $accessToken")
+          .header("Content-Type", "application/json")
+          .post(v4Payload.toString().toRequestBody(client.jsonMediaType()))
+          .build()
+        client.execObj(req)
+      } catch (e: Exception) {
+        val msg = e.message.orEmpty()
+        if (msg.contains("p_is_enabled", ignoreCase = true) || msg.contains("function", ignoreCase = true)) {
+          val v2Payload = JSONObject()
+            .put("p_day_of_week", schedule.dayOfWeek)
+            .put("p_session", schedule.session)
+            .put("p_scheduled_time", schedule.scheduledTime)
+          val req = Request.Builder()
+            .url("${client.baseUrl()}/rest/v1/rpc/upsert_departure_schedule")
+            .header("apikey", client.key())
+            .header("Authorization", "Bearer $accessToken")
+            .header("Content-Type", "application/json")
+            .post(v2Payload.toString().toRequestBody(client.jsonMediaType()))
+            .build()
+          client.execObj(req)
+        } else {
+          throw e
+        }
+      }
       val dow = o.optInt("day_of_week", schedule.dayOfWeek)
       val sess = DepartureSession.fromCode(o.optString("session"))
       schedule.copy(
@@ -110,6 +147,7 @@ class SupabaseUpgradeClient(private val client: SupabaseClient) {
         updatedByName = o.optString("updated_by_name"),
         remoteId = o.optString("id"),
         syncState = SyncStates.SYNCED,
+        isEnabled = o.optBoolean("is_enabled", schedule.isEnabled),
       )
     }
   }

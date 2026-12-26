@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,18 +23,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material.icons.filled.WbTwilight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +52,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,15 +67,22 @@ import androidx.compose.ui.unit.dp
 import com.example.data.DepartureRecordEntity
 import com.example.data.StudentEntity
 import com.example.data.SyncStates
+import com.example.domain.DateUtils
 import com.example.domain.DepartureScheduleCalculator
 import com.example.domain.DepartureSession
 import com.example.domain.InstantSearch
 import com.example.ui.StudyPrepUiState
-import com.example.ui.components.CalendarPickerDialog
-import com.example.ui.components.EmptyStatePanel
-import com.example.ui.theme.AttendanceColors
-import com.example.ui.theme.LocalIsDarkTheme
+import com.example.ui.components.InstantSearchBar
+import com.example.ui.theme.DormColors
+import kotlinx.coroutines.delay
 
+/**
+ * Dedicated screen: Late Students — Дермондагон.
+ * Educators manually record ONLY students who leave late for Morning or Evening departure.
+ * Unrecorded students are NEVER automatically marked late.
+ * Color scale: 1–5m Yellow, 6–15m Orange, 16+m Red.
+ * Live clock runs in Asia/Dushanbe timezone.
+ */
 @Composable
 fun LateDeparturesScreen(
   state: StudyPrepUiState,
@@ -82,293 +97,419 @@ fun LateDeparturesScreen(
     existingId: Long,
     finalizeNow: Boolean,
   ) -> Unit,
-  onFinalizeRecord: (DepartureRecordEntity) -> Unit,
-  onDeleteRecord: (DepartureRecordEntity) -> Unit,
+  onFinalizeDeparture: (DepartureRecordEntity) -> Unit,
+  onDeleteDeparture: (DepartureRecordEntity) -> Unit,
+  onOpenStudentProfile: (Long) -> Unit = {},
 ) {
-  val strings = state.strings
-  val dark = LocalIsDarkTheme.current
-
+  val isDark = isSystemInDarkTheme()
+  val isAdmin = state.session?.role?.name == "ADMIN" || state.session == null
   var selectedSession by remember { mutableStateOf(DepartureSession.MORNING) }
-  var filterAllSessions by remember { mutableStateOf(false) }
+  var historyTab by remember { mutableIntStateOf(0) } // 0=Today, 1=Weekly, 2=Monthly
   var searchQuery by remember { mutableStateOf("") }
-  var filterClass by remember { mutableStateOf<String?>(null) }
-  var filterRoom by remember { mutableStateOf<String?>(null) }
-  var filterGroup by remember { mutableStateOf<String?>(null) }
-  var showCalendar by remember { mutableStateOf(false) }
+  var filterClass by remember { mutableStateOf("") }
+  var filterRoom by remember { mutableStateOf("") }
+  var filterGroup by remember { mutableStateOf("") }
   var showRecordDialog by remember { mutableStateOf(false) }
   var editingRecord by remember { mutableStateOf<DepartureRecordEntity?>(null) }
-  var confirmFinalize by remember { mutableStateOf<DepartureRecordEntity?>(null) }
+  var showDateDialog by remember { mutableStateOf(false) }
+  var liveClock by remember { mutableStateOf(DateUtils.currentHhMmSsDushanbe()) }
 
-  val studentById = remember(state.activeStudents) { state.activeStudents.associateBy { it.id } }
-  val activeScheduledTime = remember(state.departureSchedules, state.selectedDate, selectedSession) {
-    DepartureScheduleCalculator.findScheduledTime(state.departureSchedules, state.selectedDate, selectedSession)
-  }
-  val dowName = remember(state.selectedDate, state.settings.language) {
-    DepartureScheduleCalculator.dayName(
-      DepartureScheduleCalculator.dayOfWeekFromIsoDate(state.selectedDate),
-      state.settings.language,
-    )
-  }
-
-  val filteredRecords = remember(
-    state.departureRecords, studentById, state.selectedDate, selectedSession, filterAllSessions,
-    searchQuery, filterClass, filterRoom, filterGroup,
-  ) {
-    state.departureRecords.mapNotNull { rec ->
-      val student = studentById[rec.studentId] ?: return@mapNotNull null
-      if (rec.date != state.selectedDate) return@mapNotNull null
-      if (!filterAllSessions && rec.session != selectedSession.code) return@mapNotNull null
-      if (filterClass != null && student.gradeClass != filterClass) return@mapNotNull null
-      if (filterRoom != null && student.room != filterRoom) return@mapNotNull null
-      if (filterGroup != null && student.groupName != filterGroup) return@mapNotNull null
-      val matchSearch = InstantSearch.matchesQuery(
-        searchQuery,
-        student.fullName,
-        student.studentCode,
-        student.gradeClass,
-        student.groupName,
-        student.room,
-        rec.reason,
-        rec.recordedByName,
-      )
-      if (!matchSearch) return@mapNotNull null
-      rec to student
+  LaunchedEffect(Unit) {
+    while (true) {
+      liveClock = DateUtils.currentHhMmSsDushanbe()
+      delay(1000L)
     }
   }
 
-  val totalLateCount = filteredRecords.count { it.first.lateMinutes > 0 }
-  val totalLateMinutes = filteredRecords.sumOf { it.first.lateMinutes }
-  val pendingCount = filteredRecords.count { it.first.syncState != SyncStates.SYNCED }
+  val studentsById = remember(state.allStudentsUnscoped) {
+    state.allStudentsUnscoped.associateBy { it.id }
+  }
+  val scheduledTime = remember(state.departureSchedules, state.selectedDate, selectedSession) {
+    DepartureScheduleCalculator.findScheduledTime(state.departureSchedules, state.selectedDate, selectedSession)
+  }
+  val isSessionEnabled = remember(state.departureSchedules, state.selectedDate, selectedSession) {
+    DepartureScheduleCalculator.isSessionEnabled(state.departureSchedules, state.selectedDate, selectedSession)
+  }
+
+  val weekStart = remember(state.selectedDate) { DateUtils.startOfWeek(state.selectedDate) }
+  val weekEnd = remember(weekStart) { DateUtils.addDays(weekStart, 6) }
+  val monthStart = remember(state.selectedDate) { DateUtils.startOfMonth(state.selectedDate) }
+  val monthEnd = remember(state.selectedDate) { DateUtils.endOfMonth(state.selectedDate) }
+
+  val filteredRecords = remember(
+    state.departureRecords,
+    state.selectedDate,
+    selectedSession,
+    historyTab,
+    searchQuery,
+    filterClass,
+    filterRoom,
+    filterGroup,
+    studentsById,
+    weekStart,
+    weekEnd,
+    monthStart,
+    monthEnd,
+  ) {
+    state.departureRecords.filter { rec ->
+      val inRange = when (historyTab) {
+        0 -> rec.date == state.selectedDate && rec.session == selectedSession.code
+        1 -> rec.date in weekStart..weekEnd && rec.session == selectedSession.code
+        else -> rec.date in monthStart..monthEnd && rec.session == selectedSession.code
+      }
+      if (!inRange) return@filter false
+      val student = studentsById[rec.studentId] ?: return@filter false
+      if (filterClass.isNotBlank() && student.gradeClass != filterClass) return@filter false
+      if (filterRoom.isNotBlank() && student.room != filterRoom) return@filter false
+      if (filterGroup.isNotBlank() && student.groupName != filterGroup) return@filter false
+      if (searchQuery.isNotBlank() && !InstantSearch.matchesQuery(
+          searchQuery,
+          student.fullName,
+          student.studentCode,
+          student.gradeClass,
+          student.groupName,
+          student.room,
+          rec.reason,
+          rec.recordedByName,
+        )
+      ) {
+        return@filter false
+      }
+      true
+    }
+  }
+
+  val totalLateCount = filteredRecords.count { it.lateMinutes > 0 }
+  val totalLateMinutes = filteredRecords.sumOf { it.lateMinutes }
+  val periodLabel = when (historyTab) {
+    0 -> state.selectedDate
+    1 -> "$weekStart – $weekEnd"
+    else -> "$monthStart – $monthEnd"
+  }
 
   LazyColumn(
-    modifier = Modifier.fillMaxSize(),
+    modifier = Modifier
+      .fillMaxSize()
+      .testTag("late_departures_screen"),
     contentPadding = PaddingValues(16.dp),
-    verticalArrangement = Arrangement.spacedBy(10.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // Header & Session Picker
+    // Live Asia/Dushanbe Header Card
     item {
-      Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+      Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
         modifier = Modifier.fillMaxWidth(),
       ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
           ) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                strings.lateDeparturesTitle,
-                style = MaterialTheme.typography.titleMedium,
+                text = state.strings.lateStudentsLabel,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
               )
               Text(
-                "$dowName • ${strings.scheduledTime}: $activeScheduledTime",
-                style = MaterialTheme.typography.bodySmall,
+                text = "Asia/Dushanbe • $liveClock",
+                style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
               )
             }
             OutlinedButton(
-              onClick = { showCalendar = true },
-              modifier = Modifier.testTag("departure_date_button"),
+              onClick = { showDateDialog = true },
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("late_date_picker_button"),
             ) {
-              Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+              Icon(Icons.Filled.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(Modifier.width(4.dp))
-              Text(state.selectedDate, maxLines = 1)
-            }
-          }
-
-          SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            SegmentedButton(
-              selected = !filterAllSessions && selectedSession == DepartureSession.MORNING,
-              onClick = { filterAllSessions = false; selectedSession = DepartureSession.MORNING },
-              shape = SegmentedButtonDefaults.itemShape(0, 3),
-              modifier = Modifier.testTag("departure_morning_tab"),
-            ) {
-              Icon(Icons.Default.WbSunny, contentDescription = null, modifier = Modifier.size(15.dp))
-              Spacer(Modifier.width(4.dp))
-              Text(strings.morningDeparture, maxLines = 1)
-            }
-            SegmentedButton(
-              selected = !filterAllSessions && selectedSession == DepartureSession.EVENING,
-              onClick = { filterAllSessions = false; selectedSession = DepartureSession.EVENING },
-              shape = SegmentedButtonDefaults.itemShape(1, 3),
-              modifier = Modifier.testTag("departure_evening_tab"),
-            ) {
-              Icon(Icons.Default.WbTwilight, contentDescription = null, modifier = Modifier.size(15.dp))
-              Spacer(Modifier.width(4.dp))
-              Text(strings.eveningDeparture, maxLines = 1)
-            }
-            SegmentedButton(
-              selected = filterAllSessions,
-              onClick = { filterAllSessions = true },
-              shape = SegmentedButtonDefaults.itemShape(2, 3),
-            ) {
-              Text(strings.all, maxLines = 1)
+              Text(DateUtils.formatShortDate(state.selectedDate))
             }
           }
 
           Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            MiniStatBadge(
-              label = "Recorded",
-              value = "${filteredRecords.size}",
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
               modifier = Modifier.weight(1f),
-            )
-            MiniStatBadge(
-              label = "Late",
-              value = "$totalLateCount (${totalLateMinutes}m)",
-              isWarning = totalLateCount > 0,
+            ) {
+              Column(modifier = Modifier.padding(12.dp)) {
+                Text("Scheduled Time", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                  text = if (isSessionEnabled) scheduledTime else "Off / Disabled",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = if (isSessionEnabled) MaterialTheme.colorScheme.onSurface else DormColors.negativeRed,
+                )
+              }
+            }
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
               modifier = Modifier.weight(1f),
-            )
-            if (pendingCount > 0) {
-              MiniStatBadge(
-                label = "PENDING",
-                value = "$pendingCount",
-                isWarning = true,
-                modifier = Modifier.weight(0.8f),
-              )
+            ) {
+              Column(modifier = Modifier.padding(12.dp)) {
+                Text("Late ($periodLabel)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                  text = "$totalLateCount • ${totalLateMinutes} min",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = if (totalLateCount > 0) DormColors.lateOrangeFg else DormColors.positiveGreen,
+                )
+              }
             }
           }
 
-          Button(
-            onClick = { editingRecord = null; showRecordDialog = true },
-            enabled = state.activeStudents.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth().height(50.dp).testTag("record_departure_button"),
-          ) {
-            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(strings.recordDeparture, fontWeight = FontWeight.Bold)
+          if (!isSessionEnabled) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(Icons.Filled.Info, contentDescription = null, tint = DormColors.lateOrangeFg, modifier = Modifier.size(16.dp))
+              Text(
+                "This departure session is marked disabled by Admin schedule.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+            }
           }
         }
       }
     }
 
-    // Search + Filter Chips
+    // Large Add Late Student Button
     item {
-      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(
-          value = searchQuery,
-          onValueChange = { searchQuery = it },
-          placeholder = { Text("Search name, ID, class, group, room...") },
-          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("departure_search_input"),
+      Button(
+        onClick = {
+          editingRecord = null
+          showRecordDialog = true
+        },
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(min = 56.dp)
+          .testTag("add_late_student_button"),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+      ) {
+        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+          text = state.strings.addLateStudentLabel,
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+    }
+
+    // Morning / Evening selector
+    item {
+      SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        SegmentedButton(
+          selected = selectedSession == DepartureSession.MORNING,
+          onClick = { selectedSession = DepartureSession.MORNING },
+          shape = SegmentedButtonDefaults.itemShape(0, 2),
+          icon = { Icon(Icons.Filled.WbSunny, contentDescription = null, modifier = Modifier.size(18.dp)) },
+          modifier = Modifier.testTag("departure_session_morning"),
+        ) {
+          Text(state.strings.morningDeparture)
+        }
+        SegmentedButton(
+          selected = selectedSession == DepartureSession.EVENING,
+          onClick = { selectedSession = DepartureSession.EVENING },
+          shape = SegmentedButtonDefaults.itemShape(1, 2),
+          icon = { Icon(Icons.Filled.WbTwilight, contentDescription = null, modifier = Modifier.size(18.dp)) },
+          modifier = Modifier.testTag("departure_session_evening"),
+        ) {
+          Text(state.strings.eveningDeparture)
+        }
+      }
+    }
+
+    // Today / Weekly / Monthly History Tabs
+    item {
+      SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        val tabs = listOf("Today", "Weekly", "Monthly")
+        tabs.forEachIndexed { idx, label ->
+          SegmentedButton(
+            selected = historyTab == idx,
+            onClick = { historyTab = idx },
+            shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
+            modifier = Modifier.testTag("late_history_tab_$idx"),
+          ) {
+            Text(label)
+          }
+        }
+      }
+    }
+
+    // Instant Search + Quick Filters
+    item {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        InstantSearchBar(
+          query = searchQuery,
+          onQueryChange = { searchQuery = it },
+          placeholder = "Search student name, ID, class, group, room…",
+          testTag = "late_search_input",
         )
         Row(
-          modifier = Modifier.horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          state.availableClasses.forEach { cls ->
+          FilterChip(
+            selected = filterClass.isEmpty() && filterRoom.isEmpty() && filterGroup.isEmpty(),
+            onClick = { filterClass = ""; filterRoom = ""; filterGroup = "" },
+            label = { Text(state.strings.all) },
+          )
+          state.availableClasses.take(6).forEach { cls ->
             FilterChip(
               selected = filterClass == cls,
-              onClick = { filterClass = if (filterClass == cls) null else cls },
-              label = { Text("${strings.gradeClass}: $cls") },
+              onClick = { filterClass = if (filterClass == cls) "" else cls },
+              label = { Text(cls) },
             )
           }
-          state.availableRooms.forEach { rm ->
+          state.availableRooms.take(6).forEach { rm ->
             FilterChip(
               selected = filterRoom == rm,
-              onClick = { filterRoom = if (filterRoom == rm) null else rm },
-              label = { Text("${strings.room}: $rm") },
-            )
-          }
-          state.availableGroups.forEach { gp ->
-            FilterChip(
-              selected = filterGroup == gp,
-              onClick = { filterGroup = if (filterGroup == gp) null else gp },
-              label = { Text("${strings.group}: $gp") },
+              onClick = { filterRoom = if (filterRoom == rm) "" else rm },
+              label = { Text("Rm $rm") },
             )
           }
         }
+      }
+    }
+
+    // Color scale legend
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        SeverityLegendPill("1–5m", 3, isDark)
+        SeverityLegendPill("6–15m", 10, isDark)
+        SeverityLegendPill("16+m", 20, isDark)
+        Spacer(Modifier.weight(1f))
+        Text(
+          "Only late recorded",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
     }
 
     if (filteredRecords.isEmpty()) {
       item {
-        EmptyStatePanel(
-          title = "No departures recorded for ${state.selectedDate}",
-          hint = "Teachers record late dormitory departures manually. No student is ever marked late automatically.",
-        )
-      }
-    } else {
-      items(filteredRecords, key = { it.first.clientRecordId }) { (rec, student) ->
-        val latePalette = if (rec.lateMinutes > 0) AttendanceColors.late(dark) else AttendanceColors.present(dark)
-        val isPending = rec.syncState != SyncStates.SYNCED
         Surface(
-          shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.surface,
-          border = BorderStroke(
-            width = 1.dp,
-            color = if (rec.lateMinutes > 0) latePalette.border else MaterialTheme.colorScheme.outline,
-          ),
+          shape = RoundedCornerShape(16.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
           modifier = Modifier.fillMaxWidth(),
         ) {
-          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Column(
+            modifier = Modifier.padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = DormColors.positiveGreen, modifier = Modifier.size(36.dp))
+            Text(
+              "No late departures recorded for $periodLabel.",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              "Tap 'Add Late Student' above only when a student leaves late. Unrecorded students remain on time.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    } else {
+      items(filteredRecords, key = { it.id }) { rec ->
+        val student = studentsById[rec.studentId] ?: return@items
+        val sev = DormColors.lateSeverityPalette(rec.lateMinutes, isDark)
+        Card(
+          shape = RoundedCornerShape(16.dp),
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, sev.border.copy(alpha = 0.7f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenStudentProfile(student.id) }
+            .testTag("departure_row_${rec.id}"),
+        ) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
             ) {
               Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  student.fullName,
-                  style = MaterialTheme.typography.titleSmall,
-                  fontWeight = FontWeight.SemiBold,
+                  text = student.fullName,
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                  listOfNotNull(
-                    student.studentCode,
-                    student.gradeClass.takeIf(String::isNotBlank)?.let { "${strings.gradeClass} $it" },
-                    student.groupName.takeIf(String::isNotBlank),
-                    student.room.takeIf(String::isNotBlank)?.let { "${strings.room} $it" },
-                  ).joinToString(" • "),
+                  text = "ID: ${student.studentCode} • ${student.gradeClass} • Gr: ${student.groupName.ifBlank { "—" }} • Rm ${student.room.ifBlank { "—" }}",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
               }
               Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = latePalette.bg,
-                border = BorderStroke(1.dp, latePalette.border),
+                shape = RoundedCornerShape(10.dp),
+                color = sev.bg,
+                border = BorderStroke(1.dp, sev.border),
               ) {
                 Text(
-                  if (rec.lateMinutes > 0) "${rec.lateMinutes}m late" else "0m on time",
-                  style = MaterialTheme.typography.labelMedium,
+                  text = if (rec.lateMinutes > 0) "+${rec.lateMinutes}m" else "On time",
+                  style = MaterialTheme.typography.labelLarge,
                   fontWeight = FontWeight.Bold,
-                  color = latePalette.fg,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                  color = sev.fg,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 )
               }
             }
 
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
             Row(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
               Text(
-                "${rec.session} • ${strings.scheduledTime}: ${rec.scheduledTime} → ${strings.actualTime}: ${rec.actualTime}",
+                text = "${rec.date} • Sched: ${rec.scheduledTime} → Actual: ${rec.actualTime}",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
               )
-            }
-
-            if (rec.reason.isNotBlank() || rec.notes.isNotBlank()) {
-              Text(
-                listOfNotNull(rec.reason.takeIf(String::isNotBlank), rec.notes.takeIf(String::isNotBlank)).joinToString(" — "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(
+                  imageVector = if (rec.syncState == SyncStates.SYNCED) Icons.Filled.CloudDone else Icons.Filled.CloudUpload,
+                  contentDescription = rec.syncState,
+                  tint = if (rec.syncState == SyncStates.SYNCED) DormColors.positiveGreen else DormColors.lateOrangeFg,
+                  modifier = Modifier.size(16.dp),
+                )
+                if (rec.isFinalized) {
+                  Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = "Finalized",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+              }
             }
 
             Row(
@@ -376,57 +517,28 @@ fun LateDeparturesScreen(
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                  shape = RoundedCornerShape(999.dp),
-                  color = if (isPending) AttendanceColors.late(dark).bg else AttendanceColors.present(dark).bg,
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                  ) {
-                    Icon(
-                      if (isPending) Icons.Default.CloudUpload else Icons.Default.CloudDone,
-                      contentDescription = if (isPending) "Pending sync" else "Synced",
-                      modifier = Modifier.size(12.dp),
-                      tint = if (isPending) AttendanceColors.late(dark).fg else AttendanceColors.present(dark).fg,
-                    )
-                    Text(
-                      if (isPending) "PENDING" else "SYNCED",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = if (isPending) AttendanceColors.late(dark).fg else AttendanceColors.present(dark).fg,
-                      fontWeight = FontWeight.Bold,
-                    )
+              Text(
+                text = buildString {
+                  if (rec.recordedByName.isNotBlank()) append("Educator: ${rec.recordedByName}")
+                  if (rec.reason.isNotBlank()) {
+                    if (isNotEmpty()) append(" • ")
+                    append("Reason: ${rec.reason}")
                   }
-                }
-                if (rec.isFinalized) {
-                  Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                      Icon(Icons.Default.Lock, contentDescription = strings.finalizedLabel, modifier = Modifier.size(12.dp))
-                      Text(strings.finalizedLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                    }
-                  }
-                }
-                if (rec.recordedByName.isNotBlank()) {
-                  Text(rec.recordedByName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-              }
-
-              if (!rec.isFinalized) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                }.ifBlank { "Recorded manually" },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+              )
+              if (!rec.isFinalized && isAdmin) {
+                Row {
                   IconButton(onClick = { editingRecord = rec; showRecordDialog = true }) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit departure")
+                    Icon(Icons.Filled.Edit, contentDescription = "Edit", modifier = Modifier.size(18.dp))
                   }
-                  IconButton(onClick = { confirmFinalize = rec }) {
-                    Icon(Icons.Default.Lock, contentDescription = strings.finalizeLabel, tint = MaterialTheme.colorScheme.primary)
+                  IconButton(onClick = { onFinalizeDeparture(rec) }) {
+                    Icon(Icons.Filled.Lock, contentDescription = "Finalize", modifier = Modifier.size(18.dp))
                   }
-                  IconButton(onClick = { onDeleteRecord(rec) }) {
-                    Icon(Icons.Default.Delete, contentDescription = strings.delete, tint = MaterialTheme.colorScheme.error)
+                  IconButton(onClick = { onDeleteDeparture(rec) }) {
+                    Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = DormColors.negativeRed, modifier = Modifier.size(18.dp))
                   }
                 }
               }
@@ -437,194 +549,221 @@ fun LateDeparturesScreen(
     }
   }
 
-  if (showCalendar) {
-    CalendarPickerDialog(
-      selectedDate = state.selectedDate,
-      markedDates = state.departureRecords.map { it.date }.toSet(),
-      onDismiss = { showCalendar = false },
-      onSelectDate = { d -> onSelectDate(d); showCalendar = false },
-    )
-  }
-
   if (showRecordDialog) {
-    val existing = editingRecord
-    RecordDepartureDialog(
+    RecordLateStudentDialog(
       students = state.activeStudents,
       date = state.selectedDate,
-      session = existing?.let { DepartureSession.fromCode(it.session) } ?: selectedSession,
-      scheduledTime = existing?.scheduledTime ?: activeScheduledTime,
-      existing = existing,
+      session = selectedSession,
+      scheduledTime = scheduledTime,
+      existing = editingRecord,
+      alreadyRecordedIds = state.departureRecords
+        .filter { it.date == state.selectedDate && it.session == selectedSession.code && it.id != (editingRecord?.id ?: -1L) }
+        .map { it.studentId }
+        .toSet(),
       onDismiss = { showRecordDialog = false; editingRecord = null },
-      onSave = { student, sess, actualTime, reason, notes, finalizeNow ->
-        onRecordDeparture(student, state.selectedDate, sess, actualTime, reason, notes, existing?.id ?: 0L, finalizeNow)
+      onConfirm = { student, actualTime, reason, notes ->
+        onRecordDeparture(
+          student,
+          state.selectedDate,
+          selectedSession,
+          actualTime,
+          reason,
+          notes,
+          editingRecord?.id ?: 0L,
+          true, // finalizeNow = true by default so teachers cannot alter after confirming
+        )
         showRecordDialog = false
         editingRecord = null
       },
     )
   }
 
-  confirmFinalize?.let { target ->
-    AlertDialog(
-      onDismissRequest = { confirmFinalize = null },
-      title = { Text("Finalize Departure Record?") },
-      text = {
-        Text("Once finalized, this departure record (${target.scheduledTime} → ${target.actualTime}, ${target.lateMinutes}m) is permanently locked and cannot be edited or deleted.")
+  if (showDateDialog) {
+    DatePickerQuickDialog(
+      currentDate = state.selectedDate,
+      availableDates = state.allDates,
+      onSelect = { d ->
+        onSelectDate(d)
+        showDateDialog = false
       },
-      confirmButton = {
-        Button(onClick = { onFinalizeRecord(target); confirmFinalize = null }) {
-          Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(strings.finalizeLabel)
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { confirmFinalize = null }) { Text(strings.cancel) }
-      },
+      onDismiss = { showDateDialog = false },
     )
   }
 }
 
 @Composable
-private fun RecordDepartureDialog(
+private fun SeverityLegendPill(label: String, sampleMinutes: Int, dark: Boolean) {
+  val palette = DormColors.lateSeverityPalette(sampleMinutes, dark)
+  Surface(
+    shape = RoundedCornerShape(8.dp),
+    color = palette.bg,
+    border = BorderStroke(1.dp, palette.border),
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      fontWeight = FontWeight.Bold,
+      color = palette.fg,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+  }
+}
+
+@Composable
+private fun RecordLateStudentDialog(
   students: List<StudentEntity>,
   date: String,
   session: DepartureSession,
   scheduledTime: String,
   existing: DepartureRecordEntity?,
+  alreadyRecordedIds: Set<Long>,
   onDismiss: () -> Unit,
-  onSave: (StudentEntity, DepartureSession, String, String, String, Boolean) -> Unit,
+  onConfirm: (StudentEntity, String, String, String) -> Unit,
 ) {
   var studentQuery by remember { mutableStateOf("") }
   var selectedStudent by remember(existing) {
-    mutableStateOf(
-      if (existing != null) students.firstOrNull { it.id == existing.studentId }
-      else students.firstOrNull()
-    )
+    mutableStateOf(existing?.let { ex -> students.firstOrNull { it.id == ex.studentId } })
   }
-  var actualTime by remember(existing) { mutableStateOf(existing?.actualTime ?: DepartureScheduleCalculator.currentHhMm()) }
+  var actualTime by remember(existing) { mutableStateOf(existing?.actualTime ?: DateUtils.currentHhMmDushanbe()) }
   var reason by remember(existing) { mutableStateOf(existing?.reason.orEmpty()) }
   var notes by remember(existing) { mutableStateOf(existing?.notes.orEmpty()) }
-  var finalizeNow by remember { mutableStateOf(false) }
 
-  val filteredStudents = remember(students, studentQuery) {
-    InstantSearch.filterStudents(students, studentQuery).take(25)
+  val filteredStudents = remember(students, studentQuery, alreadyRecordedIds) {
+    InstantSearch.filterStudents(students, studentQuery)
+      .filter { it.id !in alreadyRecordedIds || it.id == existing?.studentId }
+      .take(12)
   }
-  val isValidActual = DepartureScheduleCalculator.isValidTime(actualTime)
-  val previewLateMinutes = remember(scheduledTime, actualTime, isValidActual) {
-    if (isValidActual) DepartureScheduleCalculator.computeLateMinutes(scheduledTime, actualTime) else 0
+  val previewLate = remember(scheduledTime, actualTime) {
+    runCatching { DepartureScheduleCalculator.computeLateMinutes(scheduledTime, actualTime) }.getOrNull()
   }
 
   AlertDialog(
     onDismissRequest = onDismiss,
     title = {
-      Column {
-        Text(if (existing == null) "Record Late Departure" else "Edit Departure")
-        Text(
-          "$date • ${session.code} • Scheduled: $scheduledTime",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.primary,
-        )
-      }
+      Text(
+        text = if (existing == null) "Add Late Student (${session.code.lowercase().replaceFirstChar(Char::uppercase)})" else "Edit Departure Record",
+        style = MaterialTheme.typography.titleLarge,
+        fontWeight = FontWeight.Bold,
+      )
     },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (existing == null) {
-          OutlinedTextField(
-            value = studentQuery,
-            onValueChange = { studentQuery = it },
-            placeholder = { Text("Search student by name, ID, room...") },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("departure_dialog_student_search"),
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(max = 460.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(
+          "Date: $date • Scheduled: $scheduledTime (Asia/Dushanbe)",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (selectedStudent == null) {
+          InstantSearchBar(
+            query = studentQuery,
+            onQueryChange = { studentQuery = it },
+            placeholder = "Search student to record…",
+            testTag = "late_dialog_search_input",
           )
-          LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 140.dp)) {
-            items(filteredStudents, key = { it.id }) { st ->
-              val isSel = selectedStudent?.id == st.id
+          LazyColumn(
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(max = 200.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            items(filteredStudents, key = { it.id }) { s ->
               Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = if (isSel) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                 modifier = Modifier
                   .fillMaxWidth()
-                  .padding(vertical = 2.dp)
-                  .clickable { selectedStudent = st },
+                  .clickable {
+                    selectedStudent = s
+                    // Auto-capture current Asia/Dushanbe time on student pick
+                    actualTime = DateUtils.currentHhMmDushanbe()
+                  }
+                  .testTag("pick_late_student_${s.id}"),
               ) {
-                Text(
-                  "${st.fullName} (${st.gradeClass} / R${st.room})",
-                  style = MaterialTheme.typography.bodySmall,
-                  fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                )
+                Column(modifier = Modifier.padding(12.dp)) {
+                  Text(s.fullName, fontWeight = FontWeight.SemiBold)
+                  Text(
+                    "ID: ${s.studentCode} • ${s.gradeClass} • Rm ${s.room.ifBlank { "—" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
               }
             }
           }
         } else {
-          Text(
-            selectedStudent?.fullName.orEmpty(),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-          )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-          OutlinedTextField(
-            value = actualTime,
-            onValueChange = { actualTime = it.take(5) },
-            label = { Text("Actual (HH:mm)") },
-            placeholder = { Text("07:23") },
-            isError = !isValidActual,
-            singleLine = true,
-            modifier = Modifier.weight(1f).testTag("departure_actual_time_input"),
-          )
           Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = if (previewLateMinutes > 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-              Text("Late", style = MaterialTheme.typography.labelSmall)
-              Text(
-                "${previewLateMinutes}m",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-              )
+            Row(
+              modifier = Modifier.padding(12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(selectedStudent!!.fullName, fontWeight = FontWeight.Bold)
+                Text(
+                  "ID: ${selectedStudent!!.studentCode} • Rm ${selectedStudent!!.room.ifBlank { "—" }}",
+                  style = MaterialTheme.typography.bodySmall,
+                )
+              }
+              if (existing == null) {
+                TextButton(onClick = { selectedStudent = null }) { Text("Change") }
+              }
             }
           }
+          OutlinedTextField(
+            value = actualTime,
+            onValueChange = { actualTime = it },
+            label = { Text("Actual Departure Time (HH:mm)") },
+            singleLine = true,
+            leadingIcon = { Icon(Icons.Filled.Schedule, contentDescription = null) },
+            supportingText = {
+              Text(
+                when {
+                  previewLate == null -> "Use 24h format HH:mm (e.g., 07:23)"
+                  previewLate > 0 -> "Calculated lateness: +$previewLate min"
+                  else -> "On time (0 min late)"
+                }
+              )
+            },
+            modifier = Modifier.fillMaxWidth().testTag("late_actual_time_input"),
+          )
+          OutlinedTextField(
+            value = reason,
+            onValueChange = { reason = it },
+            label = { Text("Reason (optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("late_reason_input"),
+          )
+          OutlinedTextField(
+            value = notes,
+            onValueChange = { notes = it },
+            label = { Text("Notes (optional)") },
+            modifier = Modifier.fillMaxWidth(),
+          )
+          Text(
+            "Confirming locks this record so educators cannot edit or delete it afterward.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
         }
-
-        OutlinedTextField(
-          value = reason,
-          onValueChange = { reason = it },
-          label = { Text("Reason (optional)") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = notes,
-          onValueChange = { notes = it },
-          label = { Text("Notes (optional)") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        FilterChip(
-          selected = finalizeNow,
-          onClick = { finalizeNow = !finalizeNow },
-          label = { Text("Finalize & Lock immediately") },
-          leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp)) },
-        )
       }
     },
     confirmButton = {
-      val targetStudent = selectedStudent
       Button(
-        onClick = {
-          if (targetStudent != null) {
-            onSave(targetStudent, session, actualTime.trim(), reason, notes, finalizeNow)
-          }
-        },
-        enabled = targetStudent != null && isValidActual,
-        modifier = Modifier.testTag("departure_save_button"),
+        onClick = { selectedStudent?.let { onConfirm(it, actualTime, reason, notes) } },
+        enabled = selectedStudent != null && previewLate != null,
+        modifier = Modifier.testTag("confirm_late_departure_button"),
       ) {
-        Text(if (finalizeNow) "Save & Lock" else "Save")
+        Text("Confirm & Lock")
       }
     },
     dismissButton = {
@@ -634,25 +773,54 @@ private fun RecordDepartureDialog(
 }
 
 @Composable
-private fun MiniStatBadge(
-  label: String,
-  value: String,
-  modifier: Modifier = Modifier,
-  isWarning: Boolean = false,
+private fun DatePickerQuickDialog(
+  currentDate: String,
+  availableDates: List<String>,
+  onSelect: (String) -> Unit,
+  onDismiss: () -> Unit,
 ) {
-  Surface(
-    modifier = modifier,
-    shape = RoundedCornerShape(8.dp),
-    color = if (isWarning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
-  ) {
-    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-      Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-      Text(
-        value,
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.Bold,
-        color = if (isWarning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
-      )
-    }
-  }
+  var input by remember { mutableStateOf(currentDate) }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("Select Date (YYYY-MM-DD)") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+          value = input,
+          onValueChange = { input = it },
+          singleLine = true,
+          label = { Text("Date") },
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          FilterChip(
+            selected = input == DateUtils.today(),
+            onClick = { input = DateUtils.today() },
+            label = { Text("Today") },
+          )
+          availableDates.take(5).forEach { d ->
+            FilterChip(
+              selected = input == d,
+              onClick = { input = d },
+              label = { Text(DateUtils.formatShortDate(d)) },
+            )
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSelect(input.trim()) },
+        enabled = DateUtils.isValidDate(input.trim()),
+      ) { Text("Apply") }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("Cancel") }
+    },
+  )
 }

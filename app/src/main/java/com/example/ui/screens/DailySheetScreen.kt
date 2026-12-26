@@ -75,7 +75,10 @@ import com.example.domain.StringsI18n
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.AttendanceCellEditorDialog
 import com.example.ui.components.CalendarPickerDialog
+import androidx.compose.runtime.mutableLongStateOf
+import com.example.domain.ReportRange
 import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.InstantSearchBar
 import com.example.ui.components.StandingBadge
 import com.example.ui.components.paletteForStatus
 
@@ -93,6 +96,7 @@ fun DailySheetScreen(
   onMessage: (String) -> Unit,
   onFinalizeCell: ((StudentEntity, Int) -> Unit)? = null,
   onRecordDisruption: ((StudentEntity, Int, String) -> Unit)? = null,
+  onOpenStudentProfile: (Long) -> Unit = {},
 ) {
   val strings = state.strings
   val clipboard = LocalClipboardManager.current
@@ -106,6 +110,9 @@ fun DailySheetScreen(
   var showNewDateDialog by remember { mutableStateOf(false) }
   var editingTarget by remember { mutableStateOf<Pair<StudentEntity, Int>?>(null) }
   var disruptionTarget by remember { mutableStateOf<StudentEntity?>(null) }
+  var lastDisruptTapMs by remember { mutableLongStateOf(0L) }
+  val (weekStart, weekEnd) = remember(state.selectedDate) { DateUtils.rangeFor(ReportRange.WEEKLY, state.selectedDate) }
+  val (monthStart, monthEnd) = remember(state.selectedDate) { DateUtils.rangeFor(ReportRange.MONTHLY, state.selectedDate) }
 
   val stats = remember(state.selectedDate, state.selectedShift, state.students, state.attendance, state.settings) {
     AttendanceCalculator.calculateDashboardStats(
@@ -293,13 +300,11 @@ fun DailySheetScreen(
     // Search + Filter Chips
     item {
       Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(
-          value = searchQuery,
-          onValueChange = { searchQuery = it },
-          placeholder = { Text(strings.searchStudents) },
-          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("daily_search_input"),
+        InstantSearchBar(
+          query = searchQuery,
+          onQueryChange = { searchQuery = it },
+          placeholder = strings.searchStudents,
+          testTag = "daily_search_input",
         )
         Row(
           modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -372,17 +377,21 @@ fun DailySheetScreen(
         val records = (1..3).map { p ->
           state.attendanceMap[AttendanceKey(student.id, state.selectedDate, state.selectedShift, p)]
         }
-        val dayDisruptions = state.disruptionRecords.count {
-          it.studentId == student.id && it.date == state.selectedDate && it.shift == state.selectedShift
-        }
-        val totalDisruptions = state.disruptionRecords.count { it.studentId == student.id }
+        val studentDis = state.disruptionRecords.filter { it.studentId == student.id }
+        val dayDisruptions = studentDis.count { it.date == state.selectedDate }
+        val weekDisruptions = studentDis.count { it.date in weekStart..weekEnd }
+        val monthDisruptions = studentDis.count { it.date in monthStart..monthEnd }
+        val totalDisruptions = studentDis.size
         StudentAttendanceRowCard(
           student = student,
           records = records,
           standing = summary?.standing,
           strings = strings,
           dayDisruptionCount = dayDisruptions,
+          weekDisruptionCount = weekDisruptions,
+          monthDisruptionCount = monthDisruptions,
           totalDisruptionCount = totalDisruptions,
+          onOpenProfile = { onOpenStudentProfile(student.id) },
           onQuickToggle = { period ->
             val existing = records[period - 1]
             if (existing?.isFinalized == true) {
@@ -396,7 +405,15 @@ fun DailySheetScreen(
           onOpenEditor = { period ->
             editingTarget = student to period
           },
-          onQuickDisruption = if (onRecordDisruption != null) { { disruptionTarget = student } } else null,
+          onQuickDisruption = if (onRecordDisruption != null) {
+            {
+              val now = System.currentTimeMillis()
+              if (now - lastDisruptTapMs >= 600L) {
+                lastDisruptTapMs = now
+                disruptionTarget = student
+              }
+            }
+          } else null,
         )
       }
     }
@@ -481,7 +498,10 @@ private fun StudentAttendanceRowCard(
   standing: com.example.domain.StandingLevel?,
   strings: com.example.domain.UiStrings,
   dayDisruptionCount: Int = 0,
+  weekDisruptionCount: Int = 0,
+  monthDisruptionCount: Int = 0,
   totalDisruptionCount: Int = 0,
+  onOpenProfile: () -> Unit = {},
   onQuickToggle: (Int) -> Unit,
   onOpenEditor: (Int) -> Unit,
   onQuickDisruption: (() -> Unit)? = null,
@@ -494,7 +514,9 @@ private fun StudentAttendanceRowCard(
   ) {
     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .clickable { onOpenProfile() },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
@@ -519,13 +541,13 @@ private fun StudentAttendanceRowCard(
           )
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-          if (dayDisruptionCount > 0 || totalDisruptionCount > 0) {
+          if (totalDisruptionCount > 0) {
             Surface(
               shape = RoundedCornerShape(6.dp),
               color = MaterialTheme.colorScheme.errorContainer,
             ) {
               Text(
-                if (dayDisruptionCount > 0) "X:$dayDisruptionCount (${totalDisruptionCount})" else "X:$totalDisruptionCount",
+                "X $dayDisruptionCount/$weekDisruptionCount/$monthDisruptionCount/$totalDisruptionCount",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onErrorContainer,

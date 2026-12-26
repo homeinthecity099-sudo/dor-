@@ -151,8 +151,8 @@ class ResumableAppUpdateTest {
 
   @Test
   fun versionAndHttpClientTimeoutsAreConfiguredProperly() {
-    assertEquals(4, BuildConfig.VERSION_CODE)
-    assertEquals("3.1", BuildConfig.VERSION_NAME)
+    assertEquals(5, BuildConfig.VERSION_CODE)
+    assertEquals("4.0", BuildConfig.VERSION_NAME)
 
     val client = AppUpdateManager.buildDefaultHttpClient()
     assertEquals(30_000, client.connectTimeoutMillis)

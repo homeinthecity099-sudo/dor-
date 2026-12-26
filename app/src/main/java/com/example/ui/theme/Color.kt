@@ -75,3 +75,60 @@ object AttendanceColors {
     StatusPalette(Color(0xFFFFFFFF), Color(0xFF64748B), Color(0xFFCBD5E1))
   }
 }
+
+object DormColors {
+  val totalBlue = Color(0xFF1D4ED8)
+  val totalBlueBgLight = Color(0xFFDBEAFE)
+  val totalBlueBgDark = Color(0xFF172554)
+
+  val positiveGreen = Color(0xFF15803D)
+  val positiveGreenBgLight = Color(0xFFDCFCE7)
+  val positiveGreenBgDark = Color(0xFF14532D)
+
+  val negativeRed = Color(0xFFB91C1C)
+  val negativeRedBgLight = Color(0xFFFEE2E2)
+  val negativeRedBgDark = Color(0xFF450A0A)
+
+  val leavePurple = Color(0xFF7E22CE)
+  val leavePurpleBgLight = Color(0xFFF3E8FF)
+  val leavePurpleBgDark = Color(0xFF3B0764)
+
+  val lateYellowFg = Color(0xFF854D0E)
+  val lateYellowBgLight = Color(0xFFFEF9C3)
+  val lateYellowBgDark = Color(0xFF422006)
+  val lateYellowBorder = Color(0xFFEAB308)
+
+  val lateOrangeFg = Color(0xFF9A3412)
+  val lateOrangeBgLight = Color(0xFFFFEDD5)
+  val lateOrangeBgDark = Color(0xFF431407)
+  val lateOrangeBorder = Color(0xFFF97316)
+
+  val lateRedFg = Color(0xFF991B1B)
+  val lateRedBgLight = Color(0xFFFEE2E2)
+  val lateRedBgDark = Color(0xFF450A0A)
+  val lateRedBorder = Color(0xFFEF4444)
+
+  val neutralGray = Color(0xFF475569)
+  val neutralGrayBgLight = Color(0xFFF1F5F9)
+  val neutralGrayBgDark = Color(0xFF1E293B)
+
+  fun lateSeverityPalette(minutes: Int, dark: Boolean): StatusPalette = when {
+    minutes <= 0 -> AttendanceColors.present(dark)
+    minutes <= 5 -> if (dark) {
+      StatusPalette(lateYellowBgDark, Color(0xFFFDE047), lateYellowBorder)
+    } else {
+      StatusPalette(lateYellowBgLight, lateYellowFg, lateYellowBorder)
+    }
+    minutes <= 15 -> if (dark) {
+      StatusPalette(lateOrangeBgDark, Color(0xFFFDBA74), lateOrangeBorder)
+    } else {
+      StatusPalette(lateOrangeBgLight, lateOrangeFg, lateOrangeBorder)
+    }
+    else -> if (dark) {
+      StatusPalette(lateRedBgDark, Color(0xFFFCA5A5), lateRedBorder)
+    } else {
+      StatusPalette(lateRedBgLight, lateRedFg, lateRedBorder)
+    }
+  }
+}
+

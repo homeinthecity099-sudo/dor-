@@ -6,13 +6,18 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import com.example.data.AttendanceEntity
+import com.example.data.BehaviorRecordEntity
+import com.example.data.CachedAssignmentEntity
+import com.example.data.CachedProfileEntity
 import com.example.data.DepartureRecordEntity
 import com.example.data.DisruptionRecordEntity
 import com.example.data.SettingsEntity
 import com.example.data.StudentEntity
 import com.example.domain.AttendanceCalculator
 import com.example.domain.AttendanceStatus
+import com.example.domain.BehaviorClassification
 import com.example.domain.DateUtils
+import com.example.domain.EducatorActivityCalculator
 import java.io.OutputStream
 import java.util.Locale
 
@@ -20,6 +25,8 @@ enum class PdfReportScope(val label: String) {
   SUMMARY("Summary & Breakdown"),
   STATISTICS("All Student Statistics"),
   DEPARTURES("Late Departures (Дермондагон)"),
+  BEHAVIOR("Behavior Journal (Дафтари рафтор)"),
+  EDUCATOR_ACTIVITY("Educator Activity (Фаъолияти мураббиён)"),
   ABSENCES("Absent Students"),
   DISRUPTIONS("Disruptions (X / Халал)"),
   CLASSROOM("By Class"),
@@ -66,14 +73,29 @@ object PdfReportExporter {
     departures: List<DepartureRecordEntity>,
     disruptions: List<DisruptionRecordEntity>,
     settings: SettingsEntity,
+    behaviorRecords: List<BehaviorRecordEntity> = emptyList(),
+    profiles: List<CachedProfileEntity> = emptyList(),
+    assignments: List<CachedAssignmentEntity> = emptyList(),
   ) {
     val activeStudents = students.filter { !it.isArchived }
     val rangedAtt = attendance.filter { it.date in request.startDate..request.endDate }
     val rangedDep = departures.filter { it.date in request.startDate..request.endDate }
     val rangedDis = disruptions.filter { it.date in request.startDate..request.endDate }
+    val rangedBeh = behaviorRecords.filter { it.date in request.startDate..request.endDate }
     val studentById = students.associateBy { it.id }
 
-    val table = buildTableData(request, activeStudents, studentById, rangedAtt, rangedDep, rangedDis, settings)
+    val table = buildTableData(
+      req = request,
+      activeStudents = activeStudents,
+      studentById = studentById,
+      rangedAtt = rangedAtt,
+      rangedDep = rangedDep,
+      rangedDis = rangedDis,
+      rangedBeh = rangedBeh,
+      profiles = profiles,
+      assignments = assignments,
+      settings = settings,
+    )
 
     val document = PdfDocument()
     try {
@@ -92,7 +114,7 @@ object PdfReportExporter {
     }
   }
 
-  private data class PdfTableData(
+  internal data class PdfTableData(
     val title: String,
     val subtitle: String,
     val headers: List<String>,
@@ -101,17 +123,23 @@ object PdfReportExporter {
     val summaryLine: String,
   )
 
-  private fun buildTableData(
+  internal fun buildTableData(
     req: PdfReportRequest,
     activeStudents: List<StudentEntity>,
     studentById: Map<Long, StudentEntity>,
     rangedAtt: List<AttendanceEntity>,
     rangedDep: List<DepartureRecordEntity>,
     rangedDis: List<DisruptionRecordEntity>,
+    rangedBeh: List<BehaviorRecordEntity>,
+    profiles: List<CachedProfileEntity>,
+    assignments: List<CachedAssignmentEntity>,
     settings: SettingsEntity,
   ): PdfTableData {
     val dateWindow = "${req.startDate} to ${req.endDate}"
     val generated = "Generated: ${DateUtils.formatDisplayDateTime(System.currentTimeMillis())}"
+    val activeBeh = rangedBeh.filter { !it.isVoided }
+    val posBehTotal = activeBeh.count { it.classification == BehaviorClassification.POSITIVE.name }
+    val negBehTotal = activeBeh.count { it.classification == BehaviorClassification.NEGATIVE.name }
 
     return when (req.scope) {
       PdfReportScope.SUMMARY -> {
@@ -145,7 +173,7 @@ object PdfReportExporter {
           headers = listOf("Group", "Students", "Marked", "Present", "Late (Min)", "Absent", "Att %", "Abs %"),
           colWeights = listOf(2.4f, 0.9f, 0.9f, 0.9f, 1.3f, 0.9f, 0.9f, 0.9f),
           rows = rows,
-          summaryLine = "Overall: Att ${String.format(Locale.US, "%.1f%%", report.attendancePercent)} • P:${report.presentPeriods} L:${report.latePeriods} (${report.totalLateMinutes}m) A:${report.absentPeriods} E:${report.excusedPeriods} S:${report.sickPeriods} • Late Departures: ${rangedDep.count { it.lateMinutes > 0 }} • Disruptions (X): ${rangedDis.size}",
+          summaryLine = "Att ${String.format(Locale.US, "%.1f%%", report.attendancePercent)} • P:${report.presentPeriods} L:${report.latePeriods} (${report.totalLateMinutes}m) A:${report.absentPeriods} • DepLate: ${rangedDep.count { it.lateMinutes > 0 }} • X: ${rangedDis.size} • Beh +$posBehTotal / -$negBehTotal",
         )
       }
 
@@ -157,7 +185,11 @@ object PdfReportExporter {
           disruptions = rangedDis,
           settings = settings,
         )
+        val behByStudent = activeBeh.groupBy { it.studentId }
         val rows = stats.map { s ->
+          val sb = behByStudent[s.student.id].orEmpty()
+          val pb = sb.count { it.classification == BehaviorClassification.POSITIVE.name }
+          val nb = sb.count { it.classification == BehaviorClassification.NEGATIVE.name }
           listOf(
             s.student.studentCode,
             s.student.fullName,
@@ -169,16 +201,17 @@ object PdfReportExporter {
             "${s.morningLateDepartures}/${s.eveningLateDepartures}",
             "${s.totalAllLateMinutes}m",
             "${s.disruptionCount}",
+            "+$pb/-$nb",
             String.format(Locale.US, "%.0f%%", s.attendancePercent),
           )
         }
         PdfTableData(
           title = "All Students Statistics",
           subtitle = "Range: $dateWindow  •  Students: ${stats.size}  •  $generated",
-          headers = listOf("ID", "Full Name", "Class", "Room", "P", "A", "Prep L", "AM/PM", "Late Min", "X", "Att %"),
-          colWeights = listOf(1.1f, 2.8f, 0.9f, 0.8f, 0.6f, 0.6f, 0.8f, 1.0f, 1.0f, 0.6f, 0.8f),
+          headers = listOf("ID", "Full Name", "Class", "Room", "P", "A", "PrepL", "AM/PM", "LateMin", "X", "Beh", "Att %"),
+          colWeights = listOf(1.0f, 2.6f, 0.8f, 0.7f, 0.55f, 0.55f, 0.7f, 0.9f, 0.9f, 0.55f, 0.9f, 0.75f),
           rows = rows,
-          summaryLine = "Total Absences: ${stats.sumOf { it.absentCount }} • Total Late Minutes: ${stats.sumOf { it.totalAllLateMinutes }}m • Total Disruptions (X): ${stats.sumOf { it.disruptionCount }}",
+          summaryLine = "Absences: ${stats.sumOf { it.absentCount }} • Late Min: ${stats.sumOf { it.totalAllLateMinutes }}m • X: ${stats.sumOf { it.disruptionCount }} • Beh +$posBehTotal / -$negBehTotal",
         )
       }
 
@@ -208,6 +241,80 @@ object PdfReportExporter {
           colWeights = listOf(1.2f, 0.9f, 2.5f, 0.8f, 0.7f, 0.8f, 0.8f, 0.8f, 1.9f, 0.8f),
           rows = rows,
           summaryLine = "Morning late: ${rangedDep.count { it.session == "MORNING" && it.lateMinutes > 0 }} • Evening late: ${rangedDep.count { it.session == "EVENING" && it.lateMinutes > 0 }} • Total late minutes: ${rangedDep.sumOf { it.lateMinutes.coerceAtLeast(0) }}m",
+        )
+      }
+
+      PdfReportScope.BEHAVIOR -> {
+        val rows = rangedBeh
+          .sortedWith(compareByDescending<BehaviorRecordEntity> { it.date }.thenByDescending { it.incidentTime })
+          .mapNotNull { b ->
+            val st = studentById[b.studentId] ?: return@mapNotNull null
+            val typeLbl = if (b.classification == BehaviorClassification.POSITIVE.name) "Positive" else "Negative"
+            listOf(
+              b.date,
+              b.incidentTime,
+              st.fullName,
+              st.gradeClass.ifBlank { "-" },
+              st.room.ifBlank { "-" },
+              typeLbl,
+              b.categoryLabel,
+              b.notes.ifBlank { "-" },
+              b.recordedByName.ifBlank { "-" },
+              if (b.isVoided) "VOIDED" else "ACTIVE",
+            )
+          }
+        PdfTableData(
+          title = "Student Behavior Journal (Дафтари рафтор)",
+          subtitle = "Range: $dateWindow  •  Entries: ${rangedBeh.size} (Active +$posBehTotal / -$negBehTotal)  •  $generated",
+          headers = listOf("Date", "Time", "Full Name", "Class", "Room", "Type", "Category", "Notes", "Educator", "Status"),
+          colWeights = listOf(1.1f, 0.7f, 2.1f, 0.7f, 0.7f, 0.9f, 2.0f, 1.8f, 1.2f, 0.8f),
+          rows = rows,
+          summaryLine = "Active Positive: $posBehTotal • Active Negative: $negBehTotal • Voided: ${rangedBeh.count { it.isVoided }} (X disruptions reported separately)",
+        )
+      }
+
+      PdfReportScope.EDUCATOR_ACTIVITY -> {
+        val targetDate = req.endDate
+        val shift1Rows = EducatorActivityCalculator.compute(
+          date = targetDate,
+          shift = 1,
+          profiles = profiles,
+          assignments = assignments,
+          students = activeStudents,
+          attendance = rangedAtt,
+        )
+        val shift2Rows = EducatorActivityCalculator.compute(
+          date = targetDate,
+          shift = 2,
+          profiles = profiles,
+          assignments = assignments,
+          students = activeStudents,
+          attendance = rangedAtt,
+        )
+        val all = (shift1Rows + shift2Rows).map { r ->
+          val statusLabel = when (r.status) {
+            com.example.domain.EducatorStatus.COMPLETED -> "Анҷом дод"
+            com.example.domain.EducatorStatus.IN_PROGRESS -> "Дар ҳоли иҷро"
+            com.example.domain.EducatorStatus.NOT_STARTED -> "Ҳанӯз оғоз накардааст"
+            com.example.domain.EducatorStatus.NO_DATA -> "Маълумоти нав дастрас нест"
+          }
+          listOf(
+            r.fullName,
+            "Shift ${r.shift}",
+            "${r.assignedCount}",
+            "${r.markedCount}",
+            "${r.unmarkedCount}",
+            statusLabel,
+            if (r.lastSyncAt > 0L) DateUtils.formatDisplayDateTime(r.lastSyncAt) else "—",
+          )
+        }
+        PdfTableData(
+          title = "Educator Activity (Фаъолияти мураббиён)",
+          subtitle = "Date: $targetDate  •  Offline/local accounts are never marked inactive  •  $generated",
+          headers = listOf("Educator", "Shift", "Assigned", "Marked", "Unmarked", "Status", "Last Activity"),
+          colWeights = listOf(2.4f, 0.9f, 0.9f, 0.9f, 0.9f, 2.0f, 1.8f),
+          rows = all,
+          summaryLine = "Educator shift entries: ${all.size} • Shift 1 date: $targetDate • Shift 2 date: $targetDate",
         )
       }
 
@@ -342,10 +449,18 @@ object PdfReportExporter {
           val disRows = rangedDis.filter { it.studentId == st.id }.map { x ->
             listOf(x.date, "Disruption (X)", "S${x.shift} Соати ${x.period}", "X", x.reason.ifBlank { "Халал расондан" })
           }
-          val allRows = (attRows + depRows + disRows).sortedByDescending { it[0] }
+          val behRows = rangedBeh.filter { it.studentId == st.id }.map { b ->
+            val tag = if (b.classification == BehaviorClassification.POSITIVE.name) "Behavior (+)" else "Behavior (-)"
+            val voidTag = if (b.isVoided) " [VOIDED]" else ""
+            listOf(b.date, tag, b.incidentTime.ifBlank { "-" }, b.categoryLabel + voidTag, b.notes.ifBlank { "-" })
+          }
+          val studentActiveBeh = activeBeh.filter { it.studentId == st.id }
+          val stPos = studentActiveBeh.count { it.classification == BehaviorClassification.POSITIVE.name }
+          val stNeg = studentActiveBeh.count { it.classification == BehaviorClassification.NEGATIVE.name }
+          val allRows = (attRows + depRows + disRows + behRows).sortedByDescending { it[0] }
           val summary = AttendanceCalculator.calculateAdvancedStudentStats(listOf(st), rangedAtt, rangedDep, rangedDis, settings).firstOrNull()
           val summaryText = if (summary != null) {
-            "Att: ${String.format(Locale.US, "%.1f%%", summary.attendancePercent)} • P:${summary.presentCount} A:${summary.absentCount} PrepL:${summary.latePrepCount} • AM/PM DepLate: ${summary.morningLateDepartures}/${summary.eveningLateDepartures} • Total Late: ${summary.totalAllLateMinutes}m • X:${summary.disruptionCount}"
+            "Att: ${String.format(Locale.US, "%.1f%%", summary.attendancePercent)} • P:${summary.presentCount} A:${summary.absentCount} • AM/PM Late: ${summary.morningLateDepartures}/${summary.eveningLateDepartures} (${summary.totalAllLateMinutes}m) • X:${summary.disruptionCount} • Beh +$stPos/-$stNeg"
           } else {
             "No records in range."
           }

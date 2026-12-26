@@ -6,13 +6,17 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import androidx.room.withTransaction
+import com.example.data.AdminNotificationEntity
 import com.example.data.AppDatabase
 import com.example.data.AttendanceEntity
+import com.example.data.BehaviorRecordEntity
 import com.example.data.DepartureRecordEntity
 import com.example.data.DisruptionRecordEntity
+import com.example.data.LeaveRecordEntity
 import com.example.data.SessionDateEntity
 import com.example.data.SettingsEntity
 import com.example.data.SyncStates
+import com.example.util.LocalNotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +47,7 @@ class SyncManager(
 ) {
   private val syncMutex = Mutex()
   private val upgradeClient = SupabaseUpgradeClient(supabase)
+  private val v4Client = SupabaseV4Client(supabase)
   private val connectivityManager =
     context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
@@ -180,6 +185,13 @@ class SyncManager(
                   updatedAt = rs.updatedAt,
                   remoteId = rs.remoteId,
                   syncState = SyncStates.SYNCED,
+                  fatherName = rs.fatherName.ifBlank { local.fatherName },
+                  fatherPhone = rs.fatherPhone.ifBlank { local.fatherPhone },
+                  motherName = rs.motherName.ifBlank { local.motherName },
+                  motherPhone = rs.motherPhone.ifBlank { local.motherPhone },
+                  emergencyContactName = rs.emergencyContactName.ifBlank { local.emergencyContactName },
+                  emergencyContactPhone = rs.emergencyContactPhone.ifBlank { local.emergencyContactPhone },
+                  emergencyContactRelation = rs.emergencyContactRelation.ifBlank { local.emergencyContactRelation },
                 )
               )
             }
@@ -477,6 +489,182 @@ class SyncManager(
           }
         }
 
+        // 7. Push/Pull v4 tables (graceful no-op if supabase_upgrade_v4.sql is not run yet)
+        val behaviorCatDao = database.behaviorCategoryDao()
+        val behaviorDao = database.behaviorRecordDao()
+        val leaveDao = database.leaveRecordDao()
+        val alertRuleDao = database.alertRuleDao()
+        val notificationDao = database.adminNotificationDao()
+        var pushedBeh = 0
+        var pushedLeaves = 0
+
+        if (activeSession.role == UserRole.ADMIN) {
+          for (cat in behaviorCatDao.getPendingSync()) {
+            v4Client.upsertBehaviorCategory(activeSession.accessToken, cat).onSuccess { saved ->
+              behaviorCatDao.upsert(saved)
+            }
+          }
+          for (rule in alertRuleDao.getPendingSync()) {
+            v4Client.upsertAlertRule(activeSession.accessToken, rule).onSuccess { saved ->
+              alertRuleDao.upsert(saved)
+            }
+          }
+        }
+        v4Client.fetchBehaviorCategories(activeSession.accessToken).getOrNull()?.let { cats ->
+          if (cats.isNotEmpty()) {
+            database.withTransaction {
+              for (c in cats) {
+                val local = behaviorCatDao.getById(c.id)
+                if (local == null || local.syncState == SyncStates.SYNCED || c.updatedAt >= local.updatedAt) {
+                  behaviorCatDao.upsert(c)
+                }
+              }
+            }
+          }
+        }
+        v4Client.fetchAlertRules(activeSession.accessToken).getOrNull()?.let { rules ->
+          if (rules.isNotEmpty()) {
+            database.withTransaction {
+              alertRuleDao.upsertAll(rules)
+            }
+          }
+        }
+
+        for (beh in behaviorDao.getPendingSync()) {
+          val sRemoteId = studentDao.getById(beh.studentId)?.remoteId ?: continue
+          val result = if (beh.remoteId != null && (beh.isVoided || beh.correctionNotes.isNotBlank()) &&
+            activeSession.role == UserRole.ADMIN
+          ) {
+            v4Client.adminUpdateBehaviorViaRpc(activeSession.accessToken, beh)
+          } else {
+            v4Client.recordBehaviorViaRpc(activeSession.accessToken, sRemoteId, beh)
+          }
+          result.onSuccess { winner ->
+            behaviorDao.markSyncResult(
+              id = beh.id,
+              remoteId = winner.id,
+              syncState = SyncStates.SYNCED,
+              serverSyncedAt = winner.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+              recordedById = winner.recordedById,
+              recordedByName = winner.recordedByName,
+            )
+            pushedBeh++
+          }
+        }
+        v4Client.fetchBehaviorRecords(activeSession.accessToken).getOrNull()?.let { remoteBeh ->
+          database.withTransaction {
+            for (rb in remoteBeh) {
+              val student = studentDao.getByRemoteId(rb.studentRemoteId) ?: continue
+              val local = behaviorDao.getByClientId(rb.clientRecordId)
+              if (local == null || (local.syncState == SyncStates.SYNCED && rb.updatedAtMillis >= local.updatedAt)) {
+                behaviorDao.upsert(
+                  BehaviorRecordEntity(
+                    id = local?.id ?: 0L,
+                    clientRecordId = rb.clientRecordId,
+                    studentId = student.id,
+                    categoryId = rb.categoryId,
+                    categoryLabel = rb.categoryLabel,
+                    classification = rb.classification,
+                    date = rb.date,
+                    incidentTime = rb.incidentTime,
+                    notes = rb.notes,
+                    recordedById = rb.recordedById,
+                    recordedByName = rb.recordedByName,
+                    recordedAtLocal = rb.recordedAtLocalMillis.takeIf { it > 0L } ?: (local?.recordedAtLocal ?: 0L),
+                    serverSyncedAt = rb.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    isFinalized = rb.isFinalized,
+                    isVoided = rb.isVoided,
+                    voidReason = rb.voidReason,
+                    correctionNotes = rb.correctionNotes,
+                    correctedByName = rb.correctedByName,
+                    correctedAt = rb.correctedAtMillis,
+                    remoteId = rb.id,
+                    syncState = SyncStates.SYNCED,
+                    updatedAt = rb.updatedAtMillis,
+                  )
+                )
+              }
+            }
+          }
+        }
+
+        for (lv in leaveDao.getPendingSync()) {
+          val sRemoteId = studentDao.getById(lv.studentId)?.remoteId ?: continue
+          v4Client.upsertLeaveRecord(activeSession.accessToken, sRemoteId, lv).onSuccess { remoteId ->
+            leaveDao.markSyncResult(lv.id, remoteId, SyncStates.SYNCED, System.currentTimeMillis())
+            pushedLeaves++
+          }
+        }
+        v4Client.fetchLeaveRecords(activeSession.accessToken).getOrNull()?.let { remoteLeaves ->
+          database.withTransaction {
+            for (rl in remoteLeaves) {
+              val student = studentDao.getByRemoteId(rl.studentRemoteId) ?: continue
+              val local = leaveDao.getByClientId(rl.clientRecordId)
+              if (local == null || (local.syncState == SyncStates.SYNCED && rl.updatedAtMillis >= local.updatedAt)) {
+                leaveDao.upsert(
+                  LeaveRecordEntity(
+                    id = local?.id ?: 0L,
+                    clientRecordId = rl.clientRecordId,
+                    studentId = student.id,
+                    startDate = rl.startDate,
+                    expectedReturnDate = rl.expectedReturnDate,
+                    actualReturnDate = rl.actualReturnDate,
+                    reason = rl.reason,
+                    recordedById = rl.recordedById,
+                    recordedByName = rl.recordedByName,
+                    recordedAtLocal = rl.recordedAtLocalMillis.takeIf { it > 0L } ?: (local?.recordedAtLocal ?: 0L),
+                    serverSyncedAt = rl.serverSyncedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    remoteId = rl.id,
+                    syncState = SyncStates.SYNCED,
+                    updatedAt = rl.updatedAtMillis,
+                  )
+                )
+              }
+            }
+          }
+        }
+
+        if (activeSession.role == UserRole.ADMIN) {
+          for (alert in notificationDao.getPendingSync()) {
+            val sRemoteId = studentDao.getById(alert.studentId)?.remoteId
+            v4Client.upsertAdminNotification(activeSession.accessToken, sRemoteId, alert).onSuccess { remoteId ->
+              notificationDao.markSyncResult(alert.id, remoteId, SyncStates.SYNCED)
+            }
+          }
+          v4Client.fetchAdminNotifications(activeSession.accessToken).getOrNull()?.let { remoteAlerts ->
+            val freshAlerts = mutableListOf<AdminNotificationEntity>()
+            database.withTransaction {
+              for (ra in remoteAlerts) {
+                val existing = notificationDao.getByDedupeKey(ra.dedupeKey)
+                val student = if (ra.studentRemoteId.isNotBlank()) studentDao.getByRemoteId(ra.studentRemoteId) else null
+                if (existing == null) {
+                  val entity = AdminNotificationEntity(
+                    dedupeKey = ra.dedupeKey,
+                    ruleId = ra.ruleId,
+                    studentId = student?.id ?: 0L,
+                    studentName = ra.studentName,
+                    gradeClass = ra.gradeClass,
+                    room = ra.room,
+                    category = ra.category,
+                    incidentCount = ra.incidentCount,
+                    periodKey = ra.periodKey,
+                    message = ra.message,
+                    createdAt = ra.createdAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    isRead = ra.isRead,
+                    remoteId = ra.id,
+                    syncState = SyncStates.SYNCED,
+                  )
+                  val id = notificationDao.insertIgnore(entity)
+                  if (id > 0L && !ra.isRead) {
+                    freshAlerts.add(entity.copy(id = id))
+                  }
+                }
+              }
+            }
+            freshAlerts.take(3).forEach { LocalNotificationHelper.showAlert(context, it) }
+          }
+        }
+
         val now = System.currentTimeMillis()
         val s = settingsDao.getOnce() ?: SettingsEntity()
         settingsDao.save(s.copy(lastSyncedAt = now, lastSyncError = ""))
@@ -485,6 +673,8 @@ class SyncManager(
           append("Synced (↑${pushedStudents}s/${pushedAttendance}a")
           if (pushedDep > 0) append("/${pushedDep}dep")
           if (pushedDis > 0) append("/${pushedDis}x")
+          if (pushedBeh > 0) append("/${pushedBeh}b")
+          if (pushedLeaves > 0) append("/${pushedLeaves}lv")
           if (pushedDeletions > 0) append("/-${pushedDeletions}d")
           append(", ↓${remoteStudents.size}s/${pulledAttendance}a")
           if (restoredConflicts > 0) append(", ${restoredConflicts} kept newer")

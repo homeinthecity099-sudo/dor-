@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -55,6 +56,7 @@ import com.example.domain.InstantSearch
 import com.example.ui.StudyPrepUiState
 import com.example.ui.components.AddEditStudentDialog
 import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.InstantSearchBar
 import com.example.ui.components.StandingBadge
 import com.example.ui.components.StatusCodeBadge
 import java.util.Locale
@@ -68,6 +70,7 @@ fun StudentsScreen(
   onDeleteStudent: (StudentEntity) -> Unit,
   onOpenImportExcel: () -> Unit,
   onDownloadTemplate: () -> Unit,
+  onOpenStudentProfile: (Long) -> Unit = {},
 ) {
   val strings = state.strings
   var searchQuery by remember { mutableStateOf("") }
@@ -134,13 +137,11 @@ fun StudentsScreen(
 
     item {
       Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(
-          value = searchQuery,
-          onValueChange = { searchQuery = it },
-          placeholder = { Text(strings.searchStudents) },
-          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+        InstantSearchBar(
+          query = searchQuery,
+          onQueryChange = { searchQuery = it },
+          placeholder = strings.searchStudents,
+          testTag = "students_search_input",
         )
         Row(
           modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -195,7 +196,10 @@ fun StudentsScreen(
           shape = RoundedCornerShape(12.dp),
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenStudentProfile(student.id) }
+            .testTag("student_card_${student.id}"),
         ) {
           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(

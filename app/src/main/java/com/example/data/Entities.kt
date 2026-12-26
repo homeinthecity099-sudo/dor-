@@ -32,6 +32,13 @@ data class StudentEntity(
   val updatedAt: Long = System.currentTimeMillis(),
   val remoteId: String? = null,
   val syncState: String = SyncStates.PENDING,
+  val fatherName: String = "",
+  val fatherPhone: String = "",
+  val motherName: String = "",
+  val motherPhone: String = "",
+  val emergencyContactName: String = "",
+  val emergencyContactPhone: String = "",
+  val emergencyContactRelation: String = "",
 )
 
 @Entity(
@@ -207,6 +214,8 @@ data class CachedServerAuditEntity(
   val recordType: String = "",
   val recordedValues: String = "",
   val syncedFromOffline: Boolean = false,
+  val deviceTime: Long = 0L,
+  val correctionReason: String = "",
 )
 
 @Entity(
@@ -222,6 +231,7 @@ data class DepartureScheduleEntity(
   val updatedByName: String = "",
   val remoteId: String? = null,
   val syncState: String = SyncStates.PENDING,
+  val isEnabled: Boolean = true,
 )
 
 @Entity(
@@ -297,3 +307,133 @@ data class DisruptionRecordEntity(
   val syncState: String = SyncStates.PENDING,
   val updatedAt: Long = System.currentTimeMillis(),
 )
+
+@Entity(
+  tableName = "behavior_categories",
+  indices = [Index(value = ["code"], unique = true)],
+)
+data class BehaviorCategoryEntity(
+  @PrimaryKey val id: String,
+  val code: String,
+  val nameEn: String,
+  val nameTj: String,
+  val classification: String, // "POSITIVE" or "NEGATIVE"
+  val isEnabled: Boolean = true,
+  val sortOrder: Int = 0,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+  tableName = "behavior_records",
+  foreignKeys = [
+    ForeignKey(
+      entity = StudentEntity::class,
+      parentColumns = ["id"],
+      childColumns = ["studentId"],
+      onDelete = ForeignKey.RESTRICT,
+    )
+  ],
+  indices = [
+    Index(value = ["clientRecordId"], unique = true),
+    Index(value = ["studentId"]),
+    Index(value = ["date", "classification"]),
+  ],
+)
+data class BehaviorRecordEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val clientRecordId: String,
+  val studentId: Long,
+  val categoryId: String,
+  val categoryLabel: String, // Snapshot so renaming/disabling categories preserves history
+  val classification: String, // "POSITIVE" or "NEGATIVE"
+  val date: String,
+  val incidentTime: String, // "HH:mm" in Asia/Dushanbe
+  val notes: String = "",
+  val recordedById: String = "",
+  val recordedByName: String = "",
+  val recordedAtLocal: Long = System.currentTimeMillis(),
+  val serverSyncedAt: Long = 0L,
+  val isFinalized: Boolean = true,
+  val isVoided: Boolean = false,
+  val voidReason: String = "",
+  val correctionNotes: String = "",
+  val correctedByName: String = "",
+  val correctedAt: Long = 0L,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+  tableName = "leave_records",
+  foreignKeys = [
+    ForeignKey(
+      entity = StudentEntity::class,
+      parentColumns = ["id"],
+      childColumns = ["studentId"],
+      onDelete = ForeignKey.RESTRICT,
+    )
+  ],
+  indices = [
+    Index(value = ["clientRecordId"], unique = true),
+    Index(value = ["studentId"]),
+    Index(value = ["startDate", "expectedReturnDate"]),
+  ],
+)
+data class LeaveRecordEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val clientRecordId: String,
+  val studentId: Long,
+  val startDate: String,
+  val expectedReturnDate: String,
+  val actualReturnDate: String = "",
+  val reason: String = "",
+  val recordedById: String = "",
+  val recordedByName: String = "",
+  val recordedAtLocal: Long = System.currentTimeMillis(),
+  val serverSyncedAt: Long = 0L,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "alert_rules")
+data class AlertRuleEntity(
+  @PrimaryKey val id: String,
+  val category: String, // LATE_DEPARTURE_COUNT, LATE_DEPARTURE_MINUTES, DISRUPTION_COUNT, ABSENCE_COUNT, NEGATIVE_BEHAVIOR_COUNT
+  val title: String,
+  val threshold: Int,
+  val period: String, // "DAILY", "WEEKLY", "MONTHLY"
+  val isEnabled: Boolean = true,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+  val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+  tableName = "admin_notifications",
+  indices = [
+    Index(value = ["dedupeKey"], unique = true),
+    Index(value = ["isRead", "createdAt"]),
+  ],
+)
+data class AdminNotificationEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val dedupeKey: String,
+  val ruleId: String,
+  val studentId: Long,
+  val studentName: String,
+  val gradeClass: String = "",
+  val room: String = "",
+  val category: String,
+  val incidentCount: Int,
+  val periodKey: String,
+  val message: String,
+  val createdAt: Long = System.currentTimeMillis(),
+  val isRead: Boolean = false,
+  val remoteId: String? = null,
+  val syncState: String = SyncStates.PENDING,
+)
+

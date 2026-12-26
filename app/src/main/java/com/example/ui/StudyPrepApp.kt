@@ -1,7 +1,10 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,12 +35,18 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SupervisorAccount
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -82,15 +91,18 @@ import com.example.io.PdfReportRequest
 import com.example.ui.screens.AdminOverviewScreen
 import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.BackupCenterScreen
+import com.example.ui.screens.BehaviorJournalScreen
 import com.example.ui.screens.DailySheetScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ExcelMatrixScreen
 import com.example.ui.screens.LateDeparturesScreen
+import com.example.ui.screens.NotificationsScreen
 import com.example.ui.screens.ReportsScreen
 import com.example.ui.screens.ResetPasswordScreen
 import com.example.ui.screens.SeparatedListsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StatisticsScreen
+import com.example.ui.screens.StudentProfileScreen
 import com.example.ui.screens.StudentsScreen
 import com.example.ui.theme.StudyPrepTheme
 
@@ -128,6 +140,24 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
   LaunchedEffect(state.authDialogOpenSignal) {
     if (state.authDialogOpenSignal > 0L) {
       showAuthDialog = true
+    }
+  }
+
+  val notifPermissionLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { /* Gracefully ignored if denied; in-app bell remains fully functional */ }
+
+  var requestedNotifPermissionOnce by remember { mutableStateOf(false) }
+  LaunchedEffect(state.destination, state.session?.role) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !requestedNotifPermissionOnce) {
+      val needsPrompt = state.destination == AppDestination.NOTIFICATIONS ||
+        (state.session?.role?.name == "ADMIN" && state.unreadNotificationsCount > 0)
+      if (needsPrompt &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+      ) {
+        requestedNotifPermissionOnce = true
+        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }
     }
   }
 
@@ -237,33 +267,37 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
 
   // Handle system back from secondary screens
   BackHandler(enabled = state.destination != AppDestination.DASHBOARD) {
-    if (state.destination == AppDestination.RESET_PASSWORD) {
-      viewModel.closeResetPasswordScreen()
-    } else {
-      viewModel.navigateTo(AppDestination.DASHBOARD)
+    when (state.destination) {
+      AppDestination.RESET_PASSWORD -> viewModel.closeResetPasswordScreen()
+      AppDestination.STUDENT_PROFILE -> viewModel.closeStudentProfile()
+      else -> viewModel.navigateTo(AppDestination.DASHBOARD)
     }
   }
 
   val strings = state.strings
   val allNavItems = remember(strings) { buildAllNavItems(strings) }
   val compactPrimaryItems = remember(allNavItems) {
-    listOf(
-      allNavItems[0], // Dashboard
-      allNavItems[2], // Daily Sheet
-      allNavItems[3], // Matrix
-      allNavItems[7], // Students
+    val byDest = allNavItems.associateBy { it.destination }
+    listOfNotNull(
+      byDest[AppDestination.DASHBOARD],
+      byDest[AppDestination.DAILY_SHEET],
+      byDest[AppDestination.EXCEL_MATRIX],
+      byDest[AppDestination.STUDENTS],
     )
   }
   val compactMoreItems = remember(allNavItems) {
-    listOf(
-      allNavItems[1], // Admin Overview
-      allNavItems[4], // Separated Lists
-      allNavItems[5], // Late Departures (Дермондагон)
-      allNavItems[6], // Statistics
-      allNavItems[8], // Admin Panel
-      allNavItems[9], // Reports
-      allNavItems[10], // Backup Center
-      allNavItems[11], // Settings
+    val byDest = allNavItems.associateBy { it.destination }
+    listOfNotNull(
+      byDest[AppDestination.LATE_DEPARTURES],
+      byDest[AppDestination.BEHAVIOR_JOURNAL],
+      byDest[AppDestination.NOTIFICATIONS],
+      byDest[AppDestination.STATISTICS],
+      byDest[AppDestination.REPORTS],
+      byDest[AppDestination.ADMIN_PANEL],
+      byDest[AppDestination.ADMIN_OVERVIEW],
+      byDest[AppDestination.SEPARATED_LISTS],
+      byDest[AppDestination.BACKUP_CENTER],
+      byDest[AppDestination.SETTINGS],
     )
   }
 
@@ -337,7 +371,15 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
               NavigationBarItem(
                 selected = moreSelected,
                 onClick = { showMoreSheet = true },
-                icon = { Icon(Icons.Default.MoreHoriz, contentDescription = strings.navMore) },
+                icon = {
+                  if (state.unreadNotificationsCount > 0) {
+                    BadgedBox(badge = { Badge { Text("${state.unreadNotificationsCount.coerceAtMost(99)}") } }) {
+                      Icon(Icons.Default.MoreHoriz, contentDescription = strings.navMore)
+                    }
+                  } else {
+                    Icon(Icons.Default.MoreHoriz, contentDescription = strings.navMore)
+                  }
+                },
                 label = { Text(strings.navMore, maxLines = 1) },
                 modifier = Modifier.testTag("nav_more"),
               )
@@ -359,8 +401,16 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                   NavigationRailItem(
                     selected = state.destination == item.destination,
                     onClick = { viewModel.navigateTo(item.destination) },
-                    icon = { Icon(item.icon, contentDescription = item.label) },
-                    label = { Text(item.label, maxLines = 1) },
+                    icon = {
+                      if (item.destination == AppDestination.NOTIFICATIONS && state.unreadNotificationsCount > 0) {
+                        BadgedBox(badge = { Badge { Text("${state.unreadNotificationsCount.coerceAtMost(99)}") } }) {
+                          Icon(item.icon, contentDescription = item.label)
+                        }
+                      } else {
+                        Icon(item.icon, contentDescription = item.label)
+                      }
+                    },
+                    label = { Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     modifier = Modifier.testTag("rail_${item.destination.name.lowercase()}"),
                   )
                 }
@@ -375,6 +425,8 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onNavigate = viewModel::navigateTo,
                 onOpenAddStudent = { showQuickAddStudent = true },
                 onCreateBackup = viewModel::createBackupNow,
+                onOpenStudentProfile = viewModel::openStudentProfile,
+                onFilterSelected = viewModel::setDashboardFilter,
               )
               AppDestination.ADMIN_OVERVIEW -> AdminOverviewScreen(
                 state = state,
@@ -388,7 +440,14 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onUpdateTeacherRole = viewModel::updateTeacherRole,
                 onCreateAssignment = viewModel::createAssignment,
                 onDeleteAssignment = viewModel::deleteAssignment,
-                onSaveDepartureSchedule = viewModel::saveDepartureSchedule,
+                onSaveDepartureSchedule = { day, session, time ->
+                  viewModel.saveDepartureSchedule(day, session, time, true)
+                },
+                onSaveDepartureScheduleV4 = viewModel::saveDepartureSchedule,
+                onApplyScheduleToDays = viewModel::applyDepartureScheduleToDays,
+                onSaveBehaviorCategory = viewModel::saveBehaviorCategory,
+                onSaveAlertRule = viewModel::saveAlertRule,
+                onOpenStudentProfile = viewModel::openStudentProfile,
               )
               AppDestination.DAILY_SHEET -> DailySheetScreen(
                 state = state,
@@ -407,6 +466,7 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onRecordDisruption = { student, period, reason ->
                   viewModel.recordDisruption(student, period, reason)
                 },
+                onOpenStudentProfile = viewModel::openStudentProfile,
               )
               AppDestination.EXCEL_MATRIX -> ExcelMatrixScreen(
                 state = state,
@@ -426,10 +486,35 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 state = state,
                 onSelectDate = viewModel::selectDate,
                 onRecordDeparture = viewModel::recordDeparture,
-                onFinalizeRecord = viewModel::finalizeDepartureRecord,
-                onDeleteRecord = viewModel::deleteDepartureRecord,
+                onFinalizeDeparture = viewModel::finalizeDepartureRecord,
+                onDeleteDeparture = viewModel::deleteDepartureRecord,
+                onOpenStudentProfile = viewModel::openStudentProfile,
               )
-              AppDestination.STATISTICS -> StatisticsScreen(state = state)
+              AppDestination.BEHAVIOR_JOURNAL -> BehaviorJournalScreen(
+                state = state,
+                onRecordBehavior = viewModel::recordBehavior,
+                onAdminVoid = viewModel::adminVoidBehaviorRecord,
+                onAdminCorrect = viewModel::adminAddBehaviorCorrection,
+                onOpenStudentProfile = viewModel::openStudentProfile,
+              )
+              AppDestination.NOTIFICATIONS -> NotificationsScreen(
+                state = state,
+                onSetRead = viewModel::setNotificationRead,
+                onMarkAllRead = viewModel::markAllNotificationsRead,
+                onEvaluateNow = { viewModel.evaluateAndNotifyAlerts() },
+                onOpenStudentProfile = viewModel::openStudentProfile,
+              )
+              AppDestination.STUDENT_PROFILE -> StudentProfileScreen(
+                state = state,
+                onBack = viewModel::closeStudentProfile,
+                onUpdateParentContacts = viewModel::updateParentContacts,
+                onRecordLeave = viewModel::recordLeave,
+                onMarkLeaveReturned = viewModel::markLeaveReturned,
+              )
+              AppDestination.STATISTICS -> StatisticsScreen(
+                state = state,
+                onOpenStudentProfile = viewModel::openStudentProfile,
+              )
               AppDestination.STUDENTS -> StudentsScreen(
                 state = state,
                 onAddStudent = viewModel::addStudent,
@@ -438,12 +523,14 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                 onDeleteStudent = viewModel::deleteStudent,
                 onOpenImportExcel = ::launchSpreadsheetImport,
                 onDownloadTemplate = { exportTemplateLauncher.launch("StudyPrep_Import_Template.xlsx") },
+                onOpenStudentProfile = viewModel::openStudentProfile,
               )
               AppDestination.REPORTS -> ReportsScreen(
                 state = state,
                 onExportExcel = ::launchExcelExport,
                 onExportPdf = ::launchPdfExport,
                 onSharePdf = { req -> viewModel.sharePdfReport(context, req) },
+                onOpenStudentProfile = viewModel::openStudentProfile,
               )
               AppDestination.BACKUP_CENTER -> BackupCenterScreen(
                 state = state,
@@ -512,12 +599,34 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
                     tint = if (state.destination == item.destination) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                   )
                 },
-                modifier = Modifier.clickable {
-                  viewModel.navigateTo(item.destination)
-                  showMoreSheet = false
-                },
+                trailingContent = if (item.destination == AppDestination.NOTIFICATIONS && state.unreadNotificationsCount > 0) {
+                  { Badge { Text("${state.unreadNotificationsCount.coerceAtMost(99)}") } }
+                } else null,
+                modifier = Modifier
+                  .clickable {
+                    viewModel.navigateTo(item.destination)
+                    showMoreSheet = false
+                  }
+                  .testTag("more_${item.destination.name.lowercase()}"),
               )
             }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            ListItem(
+              headlineContent = { Text(strings.checkUpdatesLabel) },
+              leadingContent = {
+                Icon(
+                  Icons.Default.SystemUpdate,
+                  contentDescription = strings.checkUpdatesLabel,
+                  tint = MaterialTheme.colorScheme.primary,
+                )
+              },
+              modifier = Modifier
+                .clickable {
+                  showMoreSheet = false
+                  viewModel.checkForUpdates(userInitiated = true)
+                }
+                .testTag("more_check_for_updates"),
+            )
           }
         }
       }
@@ -598,13 +707,15 @@ fun StudyPrepApp(viewModel: StudyPrepViewModel) {
 
 private fun buildAllNavItems(strings: UiStrings): List<NavItem> = listOf(
   NavItem(AppDestination.DASHBOARD, strings.navDashboard, Icons.Default.Dashboard),
-  NavItem(AppDestination.ADMIN_OVERVIEW, "Dorm Overview", Icons.Default.SupervisorAccount),
   NavItem(AppDestination.DAILY_SHEET, strings.navDaily, Icons.Default.PlaylistAddCheck),
+  NavItem(AppDestination.LATE_DEPARTURES, strings.navLateDepartures, Icons.Default.Schedule),
+  NavItem(AppDestination.BEHAVIOR_JOURNAL, strings.behaviorJournalTitle, Icons.Default.MenuBook),
+  NavItem(AppDestination.NOTIFICATIONS, strings.notificationsTitle, Icons.Default.Notifications),
   NavItem(AppDestination.EXCEL_MATRIX, strings.navMatrix, Icons.Default.TableChart),
   NavItem(AppDestination.SEPARATED_LISTS, strings.navLists, Icons.Default.FormatListBulleted),
-  NavItem(AppDestination.LATE_DEPARTURES, strings.navLateDepartures, Icons.Default.Schedule),
   NavItem(AppDestination.STATISTICS, strings.navStatistics, Icons.Default.BarChart),
   NavItem(AppDestination.STUDENTS, strings.navStudents, Icons.Default.Groups),
+  NavItem(AppDestination.ADMIN_OVERVIEW, "Dorm Overview", Icons.Default.SupervisorAccount),
   NavItem(AppDestination.ADMIN_PANEL, "Admin Panel", Icons.Default.AdminPanelSettings),
   NavItem(AppDestination.REPORTS, strings.navReports, Icons.Default.Assessment),
   NavItem(AppDestination.BACKUP_CENTER, strings.navBackup, Icons.Default.Backup),
@@ -612,12 +723,15 @@ private fun buildAllNavItems(strings: UiStrings): List<NavItem> = listOf(
 )
 
 private fun labelForDestination(dest: AppDestination, strings: UiStrings): String = when (dest) {
-  AppDestination.DASHBOARD -> strings.appTitle
+  AppDestination.DASHBOARD -> strings.dashboardHeaderTitle
   AppDestination.ADMIN_OVERVIEW -> "Dormitory Overview"
   AppDestination.DAILY_SHEET -> strings.navDaily
   AppDestination.EXCEL_MATRIX -> strings.navMatrix
   AppDestination.SEPARATED_LISTS -> strings.navLists
   AppDestination.LATE_DEPARTURES -> strings.lateDeparturesTitle
+  AppDestination.BEHAVIOR_JOURNAL -> strings.behaviorJournalTitle
+  AppDestination.NOTIFICATIONS -> strings.notificationsTitle
+  AppDestination.STUDENT_PROFILE -> strings.studentProfileTitle
   AppDestination.STATISTICS -> strings.navStatistics
   AppDestination.STUDENTS -> strings.navStudents
   AppDestination.ADMIN_PANEL -> "Admin Panel"

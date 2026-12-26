@@ -70,6 +70,9 @@ enum class AppDestination {
   EXCEL_MATRIX,
   SEPARATED_LISTS,
   LATE_DEPARTURES,
+  BEHAVIOR_JOURNAL,
+  NOTIFICATIONS,
+  STUDENT_PROFILE,
   STATISTICS,
   STUDENTS,
   ADMIN_PANEL,
@@ -278,4 +281,122 @@ data class WeeklyMonthlyComparison(
   val thisMonth: PeriodComparisonSnapshot,
   val lastMonth: PeriodComparisonSnapshot,
 )
+
+enum class BehaviorClassification(val code: String) {
+  POSITIVE("POSITIVE"),
+  NEGATIVE("NEGATIVE");
+
+  companion object {
+    fun fromCode(code: String?): BehaviorClassification =
+      if (code?.trim()?.uppercase() == "POSITIVE") POSITIVE else NEGATIVE
+  }
+}
+
+enum class AlertCategory(val code: String) {
+  LATE_DEPARTURE_COUNT("LATE_DEPARTURE_COUNT"),
+  LATE_DEPARTURE_MINUTES("LATE_DEPARTURE_MINUTES"),
+  DISRUPTION_COUNT("DISRUPTION_COUNT"),
+  ABSENCE_COUNT("ABSENCE_COUNT"),
+  NEGATIVE_BEHAVIOR_COUNT("NEGATIVE_BEHAVIOR_COUNT");
+
+  companion object {
+    fun fromCode(code: String?): AlertCategory =
+      entries.firstOrNull { it.code == code?.trim()?.uppercase() } ?: LATE_DEPARTURE_COUNT
+  }
+}
+
+enum class AlertPeriod(val code: String) {
+  DAILY("DAILY"),
+  WEEKLY("WEEKLY"),
+  MONTHLY("MONTHLY");
+
+  companion object {
+    fun fromCode(code: String?): AlertPeriod =
+      entries.firstOrNull { it.code == code?.trim()?.uppercase() } ?: WEEKLY
+  }
+}
+
+enum class LateSeverity {
+  ON_TIME,   // 0 min
+  MILD,      // 1-5 min (Yellow)
+  MODERATE,  // 6-15 min (Orange)
+  SEVERE;    // 16+ min (Red)
+
+  companion object {
+    fun fromMinutes(minutes: Int): LateSeverity = when {
+      minutes <= 0 -> ON_TIME
+      minutes <= 5 -> MILD
+      minutes <= 15 -> MODERATE
+      else -> SEVERE
+    }
+  }
+}
+
+enum class EducatorStatus {
+  COMPLETED,       // Green: Анҷом дод
+  IN_PROGRESS,     // Orange: Дар ҳоли иҷро
+  NOT_STARTED,     // Red: Ҳанӯз оғоз накардааст
+  NO_DATA,         // Gray: Маълумоти нав дастрас нест (never treat offline as inactive!)
+}
+
+data class EducatorActivityRow(
+  val educatorId: String,
+  val fullName: String,
+  val email: String,
+  val shift: Int,
+  val assignedClasses: String,
+  val assignedGroups: String,
+  val assignedRooms: String,
+  val assignedStudents: List<StudentEntity>,
+  val markedCount: Int,
+  val unmarkedStudents: List<StudentEntity>,
+  val lastSyncAt: Long,
+  val completionTimeAt: Long,
+  val status: EducatorStatus,
+) {
+  val assignedCount: Int get() = assignedStudents.size
+  val unmarkedCount: Int get() = unmarkedStudents.size
+  val completionPercent: Double
+    get() = if (assignedCount == 0) 0.0 else (markedCount.toDouble() / assignedCount.toDouble()) * 100.0
+}
+
+enum class DashboardFilterType {
+  ALL,
+  PRESENT,
+  ABSENT,
+  ON_LEAVE,
+  LATE_STUDENTS,
+  DISRUPTIONS,
+  POSITIVE_BEHAVIOR,
+  NEGATIVE_BEHAVIOR,
+  UNMARKED,
+  PENDING_SYNC,
+}
+
+object PhoneValidator {
+  private val e164Regex = Regex("^\\+[1-9][0-9]{7,14}$")
+  private val tajikLocalRegex = Regex("^[0-9]{9}$")
+
+  fun normalize(raw: String): String {
+    val stripped = raw.trim().replace(Regex("[\\s\\-()]"), "")
+    if (stripped.isEmpty()) return ""
+    return when {
+      stripped.startsWith("00") -> "+${stripped.substring(2)}"
+      tajikLocalRegex.matches(stripped) -> "+992$stripped"
+      else -> stripped
+    }
+  }
+
+  fun isValid(raw: String): Boolean {
+    val clean = normalize(raw)
+    if (clean.isEmpty()) return true // optional field
+    return e164Regex.matches(clean)
+  }
+
+  fun formatDialUri(raw: String): String? {
+    val clean = normalize(raw)
+    return if (clean.isNotEmpty() && e164Regex.matches(clean)) "tel:$clean" else null
+  }
+}
+
 

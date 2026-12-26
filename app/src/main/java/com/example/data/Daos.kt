@@ -52,6 +52,25 @@ interface StudentDao {
   @Query("DELETE FROM students WHERE id = :id")
   suspend fun deleteById(id: Long)
 
+  @Query(
+    "UPDATE students SET fatherName = :fatherName, fatherPhone = :fatherPhone, " +
+      "motherName = :motherName, motherPhone = :motherPhone, " +
+      "emergencyContactName = :emergencyContactName, emergencyContactPhone = :emergencyContactPhone, " +
+      "emergencyContactRelation = :emergencyContactRelation, updatedAt = :updatedAt, " +
+      "syncState = 'PENDING' WHERE id = :id"
+  )
+  suspend fun updateParentContacts(
+    id: Long,
+    fatherName: String,
+    fatherPhone: String,
+    motherName: String,
+    motherPhone: String,
+    emergencyContactName: String,
+    emergencyContactPhone: String,
+    emergencyContactRelation: String,
+    updatedAt: Long,
+  )
+
   @Query("DELETE FROM students")
   suspend fun deleteAll()
 }
@@ -313,6 +332,15 @@ interface DepartureRecordDao {
   @Query("SELECT * FROM departure_records WHERE id = :id LIMIT 1")
   suspend fun getById(id: Long): DepartureRecordEntity?
 
+  @Query("SELECT * FROM departure_records WHERE studentId = :studentId AND date = :date AND session = :session LIMIT 1")
+  suspend fun getByStudentDateSession(studentId: Long, date: String, session: String): DepartureRecordEntity?
+
+  @Query("SELECT * FROM departure_records WHERE date BETWEEN :startDate AND :endDate ORDER BY date DESC, actualTime DESC")
+  suspend fun getInRange(startDate: String, endDate: String): List<DepartureRecordEntity>
+
+  @Query("DELETE FROM departure_records")
+  suspend fun deleteAll()
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsert(record: DepartureRecordEntity): Long
 
@@ -388,6 +416,202 @@ interface DisruptionRecordDao {
 
   @Query("DELETE FROM disruption_records WHERE id = :id AND isFinalized = 0")
   suspend fun deleteUnfinalizedById(id: Long)
+
+  @Query("DELETE FROM disruption_records")
+  suspend fun deleteAll()
 }
 
+@Dao
+interface BehaviorCategoryDao {
+  @Query("SELECT * FROM behavior_categories ORDER BY classification ASC, sortOrder ASC, nameEn ASC")
+  fun observeAll(): Flow<List<BehaviorCategoryEntity>>
 
+  @Query("SELECT * FROM behavior_categories ORDER BY classification ASC, sortOrder ASC, nameEn ASC")
+  suspend fun getAllOnce(): List<BehaviorCategoryEntity>
+
+  @Query("SELECT * FROM behavior_categories WHERE id = :id LIMIT 1")
+  suspend fun getById(id: String): BehaviorCategoryEntity?
+
+  @Query("SELECT * FROM behavior_categories WHERE syncState != 'SYNCED'")
+  suspend fun getPendingSync(): List<BehaviorCategoryEntity>
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertAllIgnore(items: List<BehaviorCategoryEntity>)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: BehaviorCategoryEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(items: List<BehaviorCategoryEntity>)
+
+  @Query("UPDATE behavior_categories SET remoteId = :remoteId, syncState = :syncState WHERE id = :id")
+  suspend fun markSyncResult(id: String, remoteId: String?, syncState: String)
+}
+
+@Dao
+interface BehaviorRecordDao {
+  @Query("SELECT * FROM behavior_records ORDER BY date DESC, incidentTime DESC, recordedAtLocal DESC")
+  fun observeAll(): Flow<List<BehaviorRecordEntity>>
+
+  @Query("SELECT * FROM behavior_records ORDER BY date DESC, incidentTime DESC, recordedAtLocal DESC")
+  suspend fun getAllOnce(): List<BehaviorRecordEntity>
+
+  @Query("SELECT * FROM behavior_records WHERE studentId = :studentId ORDER BY date DESC, incidentTime DESC")
+  suspend fun getForStudent(studentId: Long): List<BehaviorRecordEntity>
+
+  @Query("SELECT * FROM behavior_records WHERE date BETWEEN :startDate AND :endDate ORDER BY date DESC, incidentTime DESC")
+  suspend fun getInRange(startDate: String, endDate: String): List<BehaviorRecordEntity>
+
+  @Query("SELECT * FROM behavior_records WHERE syncState != 'SYNCED' ORDER BY updatedAt ASC")
+  suspend fun getPendingSync(): List<BehaviorRecordEntity>
+
+  @Query("SELECT * FROM behavior_records WHERE clientRecordId = :clientRecordId LIMIT 1")
+  suspend fun getByClientId(clientRecordId: String): BehaviorRecordEntity?
+
+  @Query("SELECT * FROM behavior_records WHERE id = :id LIMIT 1")
+  suspend fun getById(id: Long): BehaviorRecordEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(record: BehaviorRecordEntity): Long
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(records: List<BehaviorRecordEntity>)
+
+  @Query(
+    "UPDATE behavior_records SET remoteId = :remoteId, syncState = :syncState, " +
+      "serverSyncedAt = CASE WHEN :serverSyncedAt > 0 THEN :serverSyncedAt ELSE serverSyncedAt END, " +
+      "recordedById = CASE WHEN :recordedById != '' THEN :recordedById ELSE recordedById END, " +
+      "recordedByName = CASE WHEN :recordedByName != '' THEN :recordedByName ELSE recordedByName END " +
+      "WHERE id = :id"
+  )
+  suspend fun markSyncResult(
+    id: Long,
+    remoteId: String?,
+    syncState: String,
+    serverSyncedAt: Long,
+    recordedById: String,
+    recordedByName: String,
+  )
+
+  @Query(
+    "UPDATE behavior_records SET isVoided = 1, voidReason = :reason, " +
+      "correctedByName = :correctedByName, correctedAt = :correctedAt, " +
+      "updatedAt = :updatedAt, syncState = 'PENDING' WHERE id = :id"
+  )
+  suspend fun voidRecord(id: Long, reason: String, correctedByName: String, correctedAt: Long, updatedAt: Long)
+
+  @Query(
+    "UPDATE behavior_records SET correctionNotes = :correctionNotes, " +
+      "correctedByName = :correctedByName, correctedAt = :correctedAt, " +
+      "updatedAt = :updatedAt, syncState = 'PENDING' WHERE id = :id"
+  )
+  suspend fun addCorrection(id: Long, correctionNotes: String, correctedByName: String, correctedAt: Long, updatedAt: Long)
+
+  @Query("DELETE FROM behavior_records")
+  suspend fun deleteAll()
+}
+
+@Dao
+interface LeaveRecordDao {
+  @Query("SELECT * FROM leave_records ORDER BY startDate DESC, recordedAtLocal DESC")
+  fun observeAll(): Flow<List<LeaveRecordEntity>>
+
+  @Query("SELECT * FROM leave_records ORDER BY startDate DESC, recordedAtLocal DESC")
+  suspend fun getAllOnce(): List<LeaveRecordEntity>
+
+  @Query("SELECT * FROM leave_records WHERE studentId = :studentId ORDER BY startDate DESC")
+  suspend fun getForStudent(studentId: Long): List<LeaveRecordEntity>
+
+  @Query("SELECT * FROM leave_records WHERE syncState != 'SYNCED' ORDER BY updatedAt ASC")
+  suspend fun getPendingSync(): List<LeaveRecordEntity>
+
+  @Query("SELECT * FROM leave_records WHERE clientRecordId = :clientRecordId LIMIT 1")
+  suspend fun getByClientId(clientRecordId: String): LeaveRecordEntity?
+
+  @Query("SELECT * FROM leave_records WHERE id = :id LIMIT 1")
+  suspend fun getById(id: Long): LeaveRecordEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(record: LeaveRecordEntity): Long
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(records: List<LeaveRecordEntity>)
+
+  @Query(
+    "UPDATE leave_records SET actualReturnDate = :actualReturnDate, updatedAt = :updatedAt, syncState = 'PENDING' WHERE id = :id"
+  )
+  suspend fun markReturned(id: Long, actualReturnDate: String, updatedAt: Long)
+
+  @Query(
+    "UPDATE leave_records SET remoteId = :remoteId, syncState = :syncState, " +
+      "serverSyncedAt = CASE WHEN :serverSyncedAt > 0 THEN :serverSyncedAt ELSE serverSyncedAt END " +
+      "WHERE id = :id"
+  )
+  suspend fun markSyncResult(id: Long, remoteId: String?, syncState: String, serverSyncedAt: Long)
+
+  @Query("DELETE FROM leave_records")
+  suspend fun deleteAll()
+}
+
+@Dao
+interface AlertRuleDao {
+  @Query("SELECT * FROM alert_rules ORDER BY category ASC, period ASC")
+  fun observeAll(): Flow<List<AlertRuleEntity>>
+
+  @Query("SELECT * FROM alert_rules ORDER BY category ASC, period ASC")
+  suspend fun getAllOnce(): List<AlertRuleEntity>
+
+  @Query("SELECT * FROM alert_rules WHERE syncState != 'SYNCED'")
+  suspend fun getPendingSync(): List<AlertRuleEntity>
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertAllIgnore(items: List<AlertRuleEntity>)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: AlertRuleEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(items: List<AlertRuleEntity>)
+
+  @Query("UPDATE alert_rules SET remoteId = :remoteId, syncState = :syncState WHERE id = :id")
+  suspend fun markSyncResult(id: String, remoteId: String?, syncState: String)
+}
+
+@Dao
+interface AdminNotificationDao {
+  @Query("SELECT * FROM admin_notifications ORDER BY createdAt DESC LIMIT 300")
+  fun observeAll(): Flow<List<AdminNotificationEntity>>
+
+  @Query("SELECT COUNT(*) FROM admin_notifications WHERE isRead = 0")
+  fun observeUnreadCount(): Flow<Int>
+
+  @Query("SELECT * FROM admin_notifications ORDER BY createdAt DESC")
+  suspend fun getAllOnce(): List<AdminNotificationEntity>
+
+  @Query("SELECT * FROM admin_notifications WHERE dedupeKey = :dedupeKey LIMIT 1")
+  suspend fun getByDedupeKey(dedupeKey: String): AdminNotificationEntity?
+
+  @Query("SELECT * FROM admin_notifications WHERE syncState != 'SYNCED'")
+  suspend fun getPendingSync(): List<AdminNotificationEntity>
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertIgnore(item: AdminNotificationEntity): Long
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertAllIgnore(items: List<AdminNotificationEntity>)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: AdminNotificationEntity): Long
+
+  @Query("UPDATE admin_notifications SET isRead = :isRead, syncState = 'PENDING' WHERE id = :id")
+  suspend fun setRead(id: Long, isRead: Boolean)
+
+  @Query("UPDATE admin_notifications SET isRead = 1, syncState = 'PENDING' WHERE isRead = 0")
+  suspend fun markAllRead()
+
+  @Query("UPDATE admin_notifications SET remoteId = :remoteId, syncState = :syncState WHERE id = :id")
+  suspend fun markSyncResult(id: Long, remoteId: String?, syncState: String)
+
+  @Query("DELETE FROM admin_notifications")
+  suspend fun deleteAll()
+}

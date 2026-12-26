@@ -26,10 +26,14 @@ import com.example.cloud.SupabaseConfig
 import com.example.cloud.SyncManager
 import com.example.cloud.UserRole
 import com.example.cloud.UserSession
+import com.example.data.AdminNotificationEntity
+import com.example.data.AlertRuleEntity
 import com.example.data.AppDatabase
 import com.example.data.AttendanceEntity
 import com.example.data.AuditLogEntity
 import com.example.data.BackupLogEntity
+import com.example.data.BehaviorCategoryEntity
+import com.example.data.BehaviorRecordEntity
 import com.example.data.CachedAssignmentEntity
 import com.example.data.CachedProfileEntity
 import com.example.data.CachedRoomEntity
@@ -39,6 +43,7 @@ import com.example.data.DatabaseHealth
 import com.example.data.DepartureRecordEntity
 import com.example.data.DepartureScheduleEntity
 import com.example.data.DisruptionRecordEntity
+import com.example.data.LeaveRecordEntity
 import com.example.data.SessionDateEntity
 import com.example.data.SettingsEntity
 import com.example.data.StudentEntity
@@ -49,6 +54,7 @@ import com.example.domain.AttendanceCalculator
 import com.example.domain.AttendanceKey
 import com.example.domain.AttendanceStatus
 import com.example.domain.BackupPreview
+import com.example.domain.DashboardFilterType
 import com.example.domain.DateUtils
 import com.example.domain.DepartureSession
 import com.example.domain.ImportCandidate
@@ -60,6 +66,7 @@ import com.example.io.PdfReportExporter
 import com.example.io.PdfReportRequest
 import com.example.io.SpreadsheetImporter
 import com.example.io.XlsxExporter
+import com.example.util.LocalNotificationHelper
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -109,6 +116,14 @@ data class StudyPrepUiState(
   val departureSchedules: List<DepartureScheduleEntity> = emptyList(),
   val departureRecords: List<DepartureRecordEntity> = emptyList(),
   val disruptionRecords: List<DisruptionRecordEntity> = emptyList(),
+  val behaviorCategories: List<BehaviorCategoryEntity> = emptyList(),
+  val behaviorRecords: List<BehaviorRecordEntity> = emptyList(),
+  val leaveRecords: List<LeaveRecordEntity> = emptyList(),
+  val alertRules: List<AlertRuleEntity> = emptyList(),
+  val adminNotifications: List<AdminNotificationEntity> = emptyList(),
+  val unreadNotificationsCount: Int = 0,
+  val selectedProfileStudentId: Long? = null,
+  val dashboardFilter: DashboardFilterType = DashboardFilterType.ALL,
 ) {
   val activeStudents: List<StudentEntity>
     get() = students.filter { !it.isArchived }
@@ -150,6 +165,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   private val _authDialogSignal = MutableStateFlow(0L)
   private val _passwordReset = MutableStateFlow(PasswordResetState())
   private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+  private val _selectedProfileStudentId = MutableStateFlow<Long?>(null)
+  private val _dashboardFilter = MutableStateFlow(DashboardFilterType.ALL)
+  private val _previousDestination = MutableStateFlow(AppDestination.DASHBOARD)
   private var autoUpdateCheckDone = false
   private var updateDownloadJob: Job? = null
   private var updateDialogVisible = true
@@ -258,8 +276,44 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     Triple(reset, canUndo, updateState)
   }
 
-  private val combinedAuthData = combine(authUiData, resetAndUndoData, upgradeData) { authUi, triple, upgrades ->
-    CombinedAuthExtras(authUi, triple.first, triple.second, triple.third, upgrades.first, upgrades.second, upgrades.third)
+  private val v4BehaviorAndAlertsData = combine(
+    repository.behaviorCategories,
+    repository.behaviorRecords,
+    repository.leaveRecords,
+    repository.alertRules,
+    repository.adminNotifications,
+  ) { categories, records, leaves, rules, notifications ->
+    V4State(categories, records, leaves, rules, notifications)
+  }
+
+  private val v4UiSelections = combine(
+    _selectedProfileStudentId,
+    _dashboardFilter,
+    repository.unreadNotificationsCount,
+  ) { profileId, dashFilter, unread ->
+    Triple(profileId, dashFilter, unread)
+  }
+
+  private val combinedAuthData = combine(
+    authUiData,
+    resetAndUndoData,
+    upgradeData,
+    v4BehaviorAndAlertsData,
+    v4UiSelections,
+  ) { authUi, triple, upgrades, v4, v4Ui ->
+    CombinedAuthExtras(
+      authUi,
+      triple.first,
+      triple.second,
+      triple.third,
+      upgrades.first,
+      upgrades.second,
+      upgrades.third,
+      v4,
+      v4Ui.first,
+      v4Ui.second,
+      v4Ui.third,
+    )
   }
 
   val uiState: StateFlow<StudyPrepUiState> = combine(baseData, metaData, cloudData, navData, combinedAuthData) { base, meta, cloud, nav, authPack ->
@@ -284,6 +338,8 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       authPack.departureSchedules.count { it.syncState != SyncStates.SYNCED } +
       authPack.departureRecords.count { it.syncState != SyncStates.SYNCED } +
       authPack.disruptionRecords.count { it.syncState != SyncStates.SYNCED } +
+      authPack.v4.records.count { it.syncState != SyncStates.SYNCED } +
+      authPack.v4.leaves.count { it.syncState != SyncStates.SYNCED } +
       meta.pendingDeletionsCount
 
     val enrichedHealth = meta.health.copy(
@@ -327,6 +383,14 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       departureSchedules = authPack.departureSchedules,
       departureRecords = authPack.departureRecords,
       disruptionRecords = authPack.disruptionRecords,
+      behaviorCategories = authPack.v4.categories,
+      behaviorRecords = authPack.v4.records,
+      leaveRecords = authPack.v4.leaves,
+      alertRules = authPack.v4.rules,
+      adminNotifications = authPack.v4.notifications,
+      unreadNotificationsCount = authPack.unreadCount,
+      selectedProfileStudentId = authPack.selectedProfileStudentId,
+      dashboardFilter = authPack.dashboardFilter,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -356,7 +420,26 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun navigateTo(destination: AppDestination) {
+    if (_destination.value != destination && _destination.value != AppDestination.STUDENT_PROFILE) {
+      _previousDestination.value = _destination.value
+    }
     _destination.value = destination
+  }
+
+  fun openStudentProfile(studentId: Long) {
+    if (_destination.value != AppDestination.STUDENT_PROFILE) {
+      _previousDestination.value = _destination.value
+    }
+    _selectedProfileStudentId.value = studentId
+    _destination.value = AppDestination.STUDENT_PROFILE
+  }
+
+  fun closeStudentProfile() {
+    _destination.value = _previousDestination.value
+  }
+
+  fun setDashboardFilter(filter: DashboardFilterType) {
+    _dashboardFilter.value = filter
   }
 
   fun selectDate(date: String) {
@@ -664,10 +747,17 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       if (!token.isNullOrBlank()) {
         supabase.signOut(token)
       }
+      val wiped = repository.clearCachedAccountDataSafely()
       sessionStore.clear()
+      _selectedProfileStudentId.value = null
+      _dashboardFilter.value = DashboardFilterType.ALL
       _authError.value = null
       _authSuccess.value = null
-      emit("Signed out. All local SQLite records remain safe on this device.")
+      if (wiped) {
+        emit("Signed out. Cached profile and notification data cleared.")
+      } else {
+        emit("Signed out. Pending offline changes were kept safely for next sync.")
+      }
     }
   }
 
@@ -843,7 +933,12 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
 
   // --- Admin Departure Schedules (Mon–Sun Morning/Evening) ---
 
-  fun saveDepartureSchedule(dayOfWeek: Int, session: DepartureSession, scheduledTime: String) {
+  fun saveDepartureSchedule(
+    dayOfWeek: Int,
+    session: DepartureSession,
+    scheduledTime: String,
+    isEnabled: Boolean = true,
+  ) {
     val curSession = sessionStore.getCurrent()
     if (curSession != null && (curSession.role != UserRole.ADMIN || !curSession.isActive)) {
       emit("Only active Admins can change departure schedules.")
@@ -852,12 +947,36 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     val actorName = curSession?.fullName?.ifBlank { curSession.email }.orEmpty()
       .ifBlank { uiState.value.settings.teacherName }
     viewModelScope.launch {
-      repository.saveDepartureSchedule(dayOfWeek, session, scheduledTime, actorName)
+      repository.saveDepartureSchedule(dayOfWeek, session, scheduledTime, actorName, isEnabled)
         .onSuccess {
-          emit("Schedule updated to $scheduledTime. Existing records unchanged.")
+          val stateText = if (isEnabled) scheduledTime else "disabled"
+          emit("Schedule updated ($stateText). Existing records unchanged.")
           triggerBackgroundSyncIfOnline()
         }
         .onFailure { emit(it.message ?: "Failed to save schedule.") }
+    }
+  }
+
+  fun applyDepartureScheduleToDays(
+    daysOfWeek: List<Int>,
+    session: DepartureSession,
+    scheduledTime: String,
+    isEnabled: Boolean,
+  ) {
+    val curSession = sessionStore.getCurrent()
+    if (curSession != null && (curSession.role != UserRole.ADMIN || !curSession.isActive)) {
+      emit("Only active Admins can change departure schedules.")
+      return
+    }
+    val actorName = curSession?.fullName?.ifBlank { curSession.email }.orEmpty()
+      .ifBlank { uiState.value.settings.teacherName }
+    viewModelScope.launch {
+      repository.applyDepartureScheduleToDays(daysOfWeek, session, scheduledTime, isEnabled, actorName)
+        .onSuccess { count ->
+          emit("Schedule applied to $count day(s). Existing records unchanged.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Failed to apply schedule.") }
     }
   }
 
@@ -893,6 +1012,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
         .onSuccess { rec ->
           val statusMsg = if (rec.lateMinutes > 0) "${rec.lateMinutes}m late" else "on time (0m)"
           emit("Departure saved for ${student.fullName}: $statusMsg.")
+          evaluateAndNotifyAlerts(date)
           triggerBackgroundSyncIfOnline()
         }
         .onFailure { emit(it.message ?: "Could not save departure.") }
@@ -946,6 +1066,7 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       )
         .onSuccess {
           emit("Recorded X (Халал расондан) for ${student.fullName}.")
+          evaluateAndNotifyAlerts(state.selectedDate)
           triggerBackgroundSyncIfOnline()
         }
         .onFailure { emit(it.message ?: "Could not record disruption.") }
@@ -968,6 +1089,179 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
       repository.deleteDisruptionRecord(record)
         .onSuccess { emit("Disruption record deleted.") }
         .onFailure { emit(it.message ?: "Could not delete disruption.") }
+    }
+  }
+
+  // --- v4.0: Behavior Journal, Leave, Parent Contacts, Alert Rules & Notifications ---
+
+  private fun isActiveAdminOrLocal(): Boolean {
+    val cur = sessionStore.getCurrent() ?: return true // Offline single-device mode
+    return cur.isActive && cur.role == UserRole.ADMIN
+  }
+
+  private fun currentActor(): Pair<String, String> {
+    val cur = sessionStore.getCurrent()
+    val id = cur?.userId.orEmpty()
+    val name = cur?.fullName?.ifBlank { cur.email }.orEmpty().ifBlank { uiState.value.settings.teacherName }
+    return id to name
+  }
+
+  fun recordBehavior(
+    student: StudentEntity,
+    category: BehaviorCategoryEntity,
+    date: String,
+    incidentTime: String,
+    notes: String,
+  ) {
+    val (actorId, actorName) = currentActor()
+    viewModelScope.launch {
+      repository.recordBehavior(
+        student = student,
+        category = category,
+        date = date,
+        incidentTime = incidentTime,
+        notes = notes,
+        recordedById = actorId,
+        recordedByName = actorName,
+      )
+        .onSuccess {
+          emit("Behavior recorded for ${student.fullName}.")
+          evaluateAndNotifyAlerts(date)
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not save behavior record.") }
+    }
+  }
+
+  fun saveBehaviorCategory(category: BehaviorCategoryEntity) {
+    val isAdmin = isActiveAdminOrLocal()
+    viewModelScope.launch {
+      repository.saveBehaviorCategory(category, isAdmin)
+        .onSuccess {
+          emit("Category saved: ${it.nameTj.ifBlank { it.nameEn }}")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Only admins can manage categories.") }
+    }
+  }
+
+  fun adminVoidBehaviorRecord(recordId: Long, reason: String) {
+    val isAdmin = isActiveAdminOrLocal()
+    val (_, actorName) = currentActor()
+    viewModelScope.launch {
+      repository.adminVoidBehaviorRecord(recordId, reason, actorName.ifBlank { "Admin" }, isAdmin)
+        .onSuccess {
+          emit("Behavior record voided (original preserved in audit history).")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not void record.") }
+    }
+  }
+
+  fun adminAddBehaviorCorrection(recordId: Long, correctionNotes: String) {
+    val isAdmin = isActiveAdminOrLocal()
+    val (_, actorName) = currentActor()
+    viewModelScope.launch {
+      repository.adminAddBehaviorCorrection(recordId, correctionNotes, actorName.ifBlank { "Admin" }, isAdmin)
+        .onSuccess {
+          emit("Correction note added.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not add correction.") }
+    }
+  }
+
+  fun recordLeave(
+    student: StudentEntity,
+    startDate: String,
+    expectedReturnDate: String,
+    reason: String,
+  ) {
+    val (actorId, actorName) = currentActor()
+    viewModelScope.launch {
+      repository.recordLeave(student, startDate, expectedReturnDate, reason, actorId, actorName)
+        .onSuccess {
+          emit("Leave recorded for ${student.fullName}.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not record leave.") }
+    }
+  }
+
+  fun markLeaveReturned(leaveId: Long, actualReturnDate: String) {
+    viewModelScope.launch {
+      repository.markLeaveReturned(leaveId, actualReturnDate)
+        .onSuccess {
+          emit("Student return recorded.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not update return date.") }
+    }
+  }
+
+  fun updateParentContacts(
+    studentId: Long,
+    fatherName: String,
+    fatherPhone: String,
+    motherName: String,
+    motherPhone: String,
+    emergencyContactName: String,
+    emergencyContactPhone: String,
+    emergencyContactRelation: String,
+  ) {
+    val isAdmin = isActiveAdminOrLocal()
+    viewModelScope.launch {
+      repository.updateStudentParentContacts(
+        studentId = studentId,
+        fatherName = fatherName,
+        fatherPhone = fatherPhone,
+        motherName = motherName,
+        motherPhone = motherPhone,
+        emergencyContactName = emergencyContactName,
+        emergencyContactPhone = emergencyContactPhone,
+        emergencyContactRelation = emergencyContactRelation,
+        isAdmin = isAdmin,
+      )
+        .onSuccess {
+          emit("Parent contacts saved securely.")
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Could not update parent contacts.") }
+    }
+  }
+
+  fun saveAlertRule(rule: AlertRuleEntity) {
+    val isAdmin = isActiveAdminOrLocal()
+    viewModelScope.launch {
+      repository.saveAlertRule(rule, isAdmin)
+        .onSuccess {
+          emit("Alert rule updated.")
+          evaluateAndNotifyAlerts(uiState.value.selectedDate)
+          triggerBackgroundSyncIfOnline()
+        }
+        .onFailure { emit(it.message ?: "Only admins can update alert rules.") }
+    }
+  }
+
+  fun evaluateAndNotifyAlerts(anchorDate: String = uiState.value.selectedDate) {
+    viewModelScope.launch {
+      val fresh = repository.evaluateAlertsNow(anchorDate)
+      if (isActiveAdminOrLocal()) {
+        fresh.take(3).forEach { alert ->
+          LocalNotificationHelper.showAlert(getApplication(), alert)
+        }
+      }
+    }
+  }
+
+  fun setNotificationRead(id: Long, isRead: Boolean) {
+    viewModelScope.launch { repository.setNotificationRead(id, isRead) }
+  }
+
+  fun markAllNotificationsRead() {
+    viewModelScope.launch {
+      repository.markAllNotificationsRead()
+      emit("All notifications marked read.")
     }
   }
 
@@ -1208,11 +1502,13 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
               departures = state.departureRecords,
               disruptions = state.disruptionRecords,
               schedules = state.departureSchedules,
+              behaviorRecords = state.behaviorRecords,
+              leaveRecords = state.leaveRecords,
             )
           } ?: error("Could not open output file.")
         }
       }
-        .onSuccess { emit("Exported 10-sheet Excel workbook (.xlsx).") }
+        .onSuccess { emit("Exported 12-sheet Excel workbook (.xlsx).") }
         .onFailure { emit("Excel export failed: ${it.message}") }
     }
   }
@@ -1231,6 +1527,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
               departures = state.departureRecords,
               disruptions = state.disruptionRecords,
               settings = state.settings,
+              behaviorRecords = state.behaviorRecords,
+              profiles = state.profiles,
+              assignments = state.assignments,
             )
           } ?: error("Could not open output file.")
         }
@@ -1257,6 +1556,9 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
               departures = state.departureRecords,
               disruptions = state.disruptionRecords,
               settings = state.settings,
+              behaviorRecords = state.behaviorRecords,
+              profiles = state.profiles,
+              assignments = state.assignments,
             )
           }
           val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
@@ -1781,6 +2083,14 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     val dialogSignal: Long,
   )
 
+  private data class V4State(
+    val categories: List<BehaviorCategoryEntity>,
+    val records: List<BehaviorRecordEntity>,
+    val leaves: List<LeaveRecordEntity>,
+    val rules: List<AlertRuleEntity>,
+    val notifications: List<AdminNotificationEntity>,
+  )
+
   private data class CombinedAuthExtras(
     val authUi: AuthUiState,
     val resetState: PasswordResetState,
@@ -1789,6 +2099,10 @@ class StudyPrepViewModel(application: Application) : AndroidViewModel(applicatio
     val departureSchedules: List<DepartureScheduleEntity>,
     val departureRecords: List<DepartureRecordEntity>,
     val disruptionRecords: List<DisruptionRecordEntity>,
+    val v4: V4State,
+    val selectedProfileStudentId: Long?,
+    val dashboardFilter: DashboardFilterType,
+    val unreadCount: Int,
   )
 }
 

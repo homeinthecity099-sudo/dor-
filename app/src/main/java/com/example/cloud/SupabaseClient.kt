@@ -557,7 +557,7 @@ class SupabaseClient(
   suspend fun upsertStudent(accessToken: String, student: StudentEntity): Result<String> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val payload = JSONObject()
+        val basePayload = JSONObject()
           .put("student_code", student.studentCode)
           .put("full_name", student.fullName)
           .put("grade_class", student.gradeClass)
@@ -566,28 +566,71 @@ class SupabaseClient(
           .put("date_added", student.dateAdded)
           .put("is_archived", student.isArchived)
           .put("notes", student.notes)
-        val req = Request.Builder()
-          .url("${baseUrl()}/rest/v1/students?on_conflict=student_code")
-          .header("apikey", key())
-          .header("Authorization", "Bearer $accessToken")
-          .header("Prefer", "resolution=merge-duplicates,return=representation")
-          .header("Content-Type", "application/json")
-          .post(payload.toString().toRequestBody(jsonMedia))
-          .build()
-        val arr = executeJsonArray(req)
+        val v4Payload = JSONObject(basePayload.toString())
+          .put("father_name", student.fatherName)
+          .put("father_phone", student.fatherPhone)
+          .put("mother_name", student.motherName)
+          .put("mother_phone", student.motherPhone)
+          .put("emergency_contact_name", student.emergencyContactName)
+          .put("emergency_contact_phone", student.emergencyContactPhone)
+          .put("emergency_contact_relation", student.emergencyContactRelation)
+
+        val arr = try {
+          val req = Request.Builder()
+            .url("${baseUrl()}/rest/v1/students?on_conflict=student_code")
+            .header("apikey", key())
+            .header("Authorization", "Bearer $accessToken")
+            .header("Prefer", "resolution=merge-duplicates,return=representation")
+            .header("Content-Type", "application/json")
+            .post(v4Payload.toString().toRequestBody(jsonMedia))
+            .build()
+          executeJsonArray(req)
+        } catch (e: Exception) {
+          val msg = e.message.orEmpty()
+          if (msg.contains("column", ignoreCase = true) || msg.contains("father_", ignoreCase = true)) {
+            val req = Request.Builder()
+              .url("${baseUrl()}/rest/v1/students?on_conflict=student_code")
+              .header("apikey", key())
+              .header("Authorization", "Bearer $accessToken")
+              .header("Prefer", "resolution=merge-duplicates,return=representation")
+              .header("Content-Type", "application/json")
+              .post(basePayload.toString().toRequestBody(jsonMedia))
+              .build()
+            executeJsonArray(req)
+          } else {
+            throw e
+          }
+        }
         arr.getJSONObject(0).getString("id")
       }
     }
 
   suspend fun fetchStudents(accessToken: String): Result<List<StudentEntity>> = withContext(Dispatchers.IO) {
     runCatching {
-      val req = Request.Builder()
-        .url("${baseUrl()}/rest/v1/students?select=id,student_code,full_name,grade_class,group_name,room,date_added,is_archived,notes,updated_at&order=full_name.asc")
+      val v4Req = Request.Builder()
+        .url(
+          "${baseUrl()}/rest/v1/students?select=id,student_code,full_name,grade_class,group_name,room,date_added,is_archived,notes,updated_at,father_name,father_phone,mother_name,mother_phone,emergency_contact_name,emergency_contact_phone,emergency_contact_relation&order=full_name.asc"
+        )
         .header("apikey", key())
         .header("Authorization", "Bearer $accessToken")
         .get()
         .build()
-      val arr = executeJsonArray(req)
+      val arr = try {
+        executeJsonArray(v4Req)
+      } catch (e: Exception) {
+        val msg = e.message.orEmpty()
+        if (msg.contains("column", ignoreCase = true) || msg.contains("father_", ignoreCase = true)) {
+          val baseReq = Request.Builder()
+            .url("${baseUrl()}/rest/v1/students?select=id,student_code,full_name,grade_class,group_name,room,date_added,is_archived,notes,updated_at&order=full_name.asc")
+            .header("apikey", key())
+            .header("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+          executeJsonArray(baseReq)
+        } else {
+          throw e
+        }
+      }
       (0 until arr.length()).mapNotNull { i ->
         val o = arr.optJSONObject(i) ?: return@mapNotNull null
         StudentEntity(
@@ -603,6 +646,13 @@ class SupabaseClient(
           updatedAt = parseIsoTimestamp(o.optString("updated_at")),
           remoteId = o.optString("id"),
           syncState = "SYNCED",
+          fatherName = o.optString("father_name"),
+          fatherPhone = o.optString("father_phone"),
+          motherName = o.optString("mother_name"),
+          motherPhone = o.optString("mother_phone"),
+          emergencyContactName = o.optString("emergency_contact_name"),
+          emergencyContactPhone = o.optString("emergency_contact_phone"),
+          emergencyContactRelation = o.optString("emergency_contact_relation"),
         )
       }
     }

@@ -32,9 +32,12 @@ object DepartureScheduleCalculator {
    * Returns ISO day of week (1=Monday .. 7=Sunday) using java.util.Calendar for API 24+ compatibility.
    */
   fun dayOfWeekFromIsoDate(isoDate: String): Int {
-    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { isLenient = false }
-    val date = sdf.parse(isoDate.trim()) ?: return Calendar.getInstance().let { calToIsoDay(it) }
-    val cal = Calendar.getInstance().apply { time = date }
+    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+      isLenient = false
+      timeZone = DateUtils.DUSHANBE_TZ
+    }
+    val date = sdf.parse(isoDate.trim()) ?: return Calendar.getInstance(DateUtils.DUSHANBE_TZ).let { calToIsoDay(it) }
+    val cal = Calendar.getInstance(DateUtils.DUSHANBE_TZ).apply { time = date }
     return calToIsoDay(cal)
   }
 
@@ -49,12 +52,9 @@ object DepartureScheduleCalculator {
     else -> 1
   }
 
-  fun currentHhMm(): String {
-    val cal = Calendar.getInstance()
-    val h = cal.get(Calendar.HOUR_OF_DAY)
-    val m = cal.get(Calendar.MINUTE)
-    return "${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}"
-  }
+  fun currentHhMm(): String = DateUtils.currentHhMmDushanbe()
+
+  fun currentTimeWithSeconds(): String = DateUtils.currentHhMmSsDushanbe()
 
   fun dayName(dayOfWeek: Int, language: String = "en"): String {
     val lang = language.lowercase()
@@ -98,13 +98,29 @@ object DepartureScheduleCalculator {
     return items
   }
 
+  fun findSchedule(
+    schedules: List<DepartureScheduleEntity>,
+    isoDate: String,
+    session: DepartureSession,
+  ): DepartureScheduleEntity? {
+    val dow = dayOfWeekFromIsoDate(isoDate)
+    return schedules.firstOrNull { it.dayOfWeek == dow && it.session == session.code }
+  }
+
+  fun isSessionEnabled(
+    schedules: List<DepartureScheduleEntity>,
+    isoDate: String,
+    session: DepartureSession,
+  ): Boolean {
+    return findSchedule(schedules, isoDate, session)?.isEnabled ?: true
+  }
+
   fun findScheduledTime(
     schedules: List<DepartureScheduleEntity>,
     isoDate: String,
     session: DepartureSession,
   ): String {
-    val dow = dayOfWeekFromIsoDate(isoDate)
-    return schedules.firstOrNull { it.dayOfWeek == dow && it.session == session.code }?.scheduledTime
+    return findSchedule(schedules, isoDate, session)?.scheduledTime
       ?: if (session == DepartureSession.MORNING) "07:00" else "21:00"
   }
 }
